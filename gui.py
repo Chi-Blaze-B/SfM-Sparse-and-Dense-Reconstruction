@@ -1,6 +1,5 @@
 """视频 / 图片集转 SfM 稀疏/稠密重建 — PySide6 图形界面。"""
 
-import argparse
 import logging
 import os
 import sys
@@ -1073,25 +1072,6 @@ class PipelineWorker(QThread):
                         f"建议更换素材。"
                     )
 
-            _gt = c.get("gt_model")
-            if _gt:
-                self._log("  ── 参考模型评测 ──")
-                try:
-                    from eval_tools import evaluate_run, format_summary
-                    _metrics = evaluate_run(
-                        sfm_result, frame_paths, _gt,
-                        img_scale=float(c.get("scale", 1.0)) if image_mode else 1.0)
-                    for _line in format_summary(_metrics).splitlines():
-                        self._log("  " + _line)
-                    try:
-                        (output_dir / "evaluation.json").write_text(
-                            json.dumps(_metrics, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
-                    except Exception as e:
-                        self._log(f"  ⚠️  写入 evaluation.json 失败: {e}")
-                except Exception as e:
-                    self._log(f"  ⚠️  评测失败: {e}")
-
             np.save(workdir / "intrinsics.npy", K)
             poses_arr = np.full((len(poses), 4, 4), np.nan, dtype=np.float32)
             for i, p in enumerate(poses):
@@ -1839,7 +1819,7 @@ class MainWindow(QMainWindow):
         self.self_calib_iter_cb.setToolTip(
             "第二遍之后再估一次残余 k1，显著时用合成值跑第三遍。\n"
             "south-building 实测：k1 误差 40%→14%、中心 17%→9%、整圈形变减半，\n"
-            "但相邻帧旋转变差、耗时约 +20%。默认关闭。")
+            "但相邻帧旋转变差、耗时约 +22%。默认关闭。")
         f2.addRow(StyledLabel("k1 迭代:", font_size=11, color=C["text_secondary"]),
                   self.self_calib_iter_cb)
         self.self_calib_cb.stateChanged.connect(self._sync_self_calib_ui)
@@ -2081,7 +2061,6 @@ class MainWindow(QMainWindow):
             "image_dir": source_path if image_mode else None,
             "output_dir": output_dir,
             "workdir": workdir,
-            "gt_model": getattr(self, "gt_model_path", None),
             "run_mode": run_mode,
             "sampling_mode": sampling_mode,
             "fps": self.fps_spin.value(),
@@ -2384,19 +2363,12 @@ class MainWindow(QMainWindow):
 
 # ---- 入口 ----
 def main():
-    # 内部评测口：界面上不显示参考模型输入框，启动时用参数注入
-    parser = argparse.ArgumentParser(add_help=True)
-    parser.add_argument("--gt-model", default=None, help=argparse.SUPPRESS)
-    args, qt_args = parser.parse_known_args()
-
     setup_logging()
     set_affinity_to_all_cores()
-    app = QApplication([sys.argv[0]] + list(qt_args))
+    app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setApplicationName("SfM Reconstruction")
     window = MainWindow()
-    if args.gt_model:
-        window.gt_model_path = os.path.abspath(args.gt_model)
     window.show()
     sys.exit(app.exec())
 

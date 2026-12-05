@@ -374,6 +374,7 @@ def reproj_cost_eval(double u, double v, double w,
     cdef double b = -f * xn * (rad + dr2 * r2) * inv_z
     cdef double c = f * (rad + dr2 * yn * yn) * inv_z
     cdef double d = -f * yn * (rad + dr2 * r2) * inv_z
+    cdef double kc = dr2 * f * xn * yn * inv_z
     cdef double ux = 2 * (y * X1 + z * X2)
     cdef double uy = 2 * (-2 * y * X0 + x * X1 + qw * X2)
     cdef double uz = 2 * (-2 * z * X0 - qw * X1 + x * X2)
@@ -387,13 +388,13 @@ def reproj_cost_eval(double u, double v, double w,
     cdef double wz = 2 * (x * X0 + y * X1)
     cdef double ww = 2 * (-y * X0 + x * X1)
 
-    Jq[0] = s * (a * ux + b * wx); Jq[1] = s * (a * uy + b * wy)
-    Jq[2] = s * (a * uz + b * wz); Jq[3] = s * (a * uw + b * ww)
-    Jq[4] = s * (c * vx + d * wx); Jq[5] = s * (c * vy + d * wy)
-    Jq[6] = s * (c * vz + d * wz); Jq[7] = s * (c * vw + d * ww)
+    Jq[0] = s * (a * ux + kc * vx + b * wx); Jq[1] = s * (a * uy + kc * vy + b * wy)
+    Jq[2] = s * (a * uz + kc * vz + b * wz); Jq[3] = s * (a * uw + kc * vw + b * ww)
+    Jq[4] = s * (kc * ux + c * vx + d * wx); Jq[5] = s * (kc * uy + c * vy + d * wy)
+    Jq[6] = s * (kc * uz + c * vz + d * wz); Jq[7] = s * (kc * uw + c * vw + d * ww)
 
-    Jt[0] = s * a; Jt[1] = 0.0; Jt[2] = s * b
-    Jt[3] = 0.0; Jt[4] = s * c; Jt[5] = s * d
+    Jt[0] = s * a; Jt[1] = s * kc; Jt[2] = s * b
+    Jt[3] = s * kc; Jt[4] = s * c; Jt[5] = s * d
 
     Jf[0] = s * xn * rad; Jf[1] = s * yn * rad
 
@@ -403,12 +404,12 @@ def reproj_cost_eval(double u, double v, double w,
     Jk[0] = s * f * xn * r2
     Jk[1] = s * f * yn * r2
 
-    JX[0] = s * (a * r00 + b * r20)
-    JX[1] = s * (a * r01 + b * r21)
-    JX[2] = s * (a * r02 + b * r22)
-    JX[3] = s * (c * r10 + d * r20)
-    JX[4] = s * (c * r11 + d * r21)
-    JX[5] = s * (c * r12 + d * r22)
+    JX[0] = s * (a * r00 + kc * r10 + b * r20)
+    JX[1] = s * (a * r01 + kc * r11 + b * r21)
+    JX[2] = s * (a * r02 + kc * r12 + b * r22)
+    JX[3] = s * (kc * r00 + c * r10 + d * r20)
+    JX[4] = s * (kc * r01 + c * r11 + d * r21)
+    JX[5] = s * (kc * r02 + c * r12 + d * r22)
 
 
 # ---------------------------------------------------------------------------

@@ -135,10 +135,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="帧图像内存缓存上限（MiB）；0 表示禁用。用于加速重复读取",
     )
 
-    # 内部评测口：不对外暴露，不进 --help
-    parser.add_argument(
-        "--gt-model", type=str, default=None, help=argparse.SUPPRESS,
-    )
     parser.add_argument(
         "--no-self-calibrate", action="store_true",
         help="关闭无标定输入的径向畸变自标定。开启时若估计到显著 k1，会用去畸变"
@@ -147,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--self-calib-iter", action="store_const", const=True, default=None,
         help="自标定后再估一次残余 k1，显著时跑第三遍（k1/中心更好，旋转可能变差，"
-             "耗时约 +20%%）",
+             "耗时约 +22%%）",
     )
     parser.add_argument(
         "--rot-edge-weight", type=float, default=None,
@@ -461,23 +457,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
                     "超过 40%% 的帧丢失/无效（%d / %d），建议更换素材。",
                     n_lost, len(frame_paths),
                 )
-
-        if args.gt_model:
-            if not image_mode:
-                logger.warning("--gt-model 只对图片集输入有意义（视频帧名无法与参考模型对应）")
-            from eval_tools import evaluate_run, format_summary
-            logger.info("=== 参考模型评测 ===")
-            eval_metrics = evaluate_run(
-                sfm_result, frame_paths, args.gt_model,
-                img_scale=args.scale if image_mode else 1.0)
-            for _line in format_summary(eval_metrics).splitlines():
-                logger.info(_line)
-            try:
-                (output_dir / "evaluation.json").write_text(
-                    json.dumps(eval_metrics, ensure_ascii=False, indent=2),
-                    encoding="utf-8")
-            except Exception as e:
-                logger.warning("写入 evaluation.json 失败: %s", e)
 
         np.save(intrinsics_file, K)
         save_poses(poses, poses_file)
