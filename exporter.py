@@ -50,6 +50,32 @@ def intr_from_K(K: np.ndarray) -> CameraIntrinsics:
     )
 
 
+def check_intrinsics_resolution(
+    K: np.ndarray, w: int, h: int, tol: float = 0.15,
+) -> Optional[str]:
+    """检查给定内参是否对应当前帧分辨率，不匹配时返回提示文本。
+
+    以主点反推内参对应的分辨率约 (2cx, 2cy)：主点通常接近图像中心，
+    若反推尺寸与当前 (w, h) 相差超过 tol，说明内参很可能来自另一个分辨率
+    （例如原图内参配缩放后的帧）。返回 None 表示匹配。
+    """
+    K = np.asarray(K, dtype=np.float64)
+    if K.shape != (3, 3):
+        return None
+    cx, cy = float(K[0, 2]), float(K[1, 2])
+    if cx <= 0.0 or cy <= 0.0:
+        return None
+    kw, kh = 2.0 * cx, 2.0 * cy
+    if abs(kw - w) <= tol * max(w, 1) and abs(kh - h) <= tol * max(h, 1):
+        return None
+    sx, sy = w / kw, h / kh
+    return (
+        f"内参主点反推分辨率约 {kw:.0f}x{kh:.0f}，当前处理分辨率 {w}x{h}；"
+        f"若内参对应的是另一分辨率，请按比例缩放 fx/fy/cx/cy"
+        f"（约 ×{sx:.3f} / ×{sy:.3f}），或改用与内参一致的输入分辨率"
+    )
+
+
 # ---- PLY ----
 _PLY_DTYPE_RGB = np.dtype([
     ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),

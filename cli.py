@@ -17,6 +17,7 @@ from frames import extract_frames, import_images, list_images, exif_focal_ratio
 from poses import estimate_poses, CameraPose, FrameStatus
 from exporter import (
     intr_from_K,
+    check_intrinsics_resolution,
     write_ply,
     write_cameras_txt,
     write_intrinsics_json,
@@ -380,10 +381,15 @@ def run_pipeline(args: argparse.Namespace) -> None:
     else:
         camera_matrix, dist_coeffs = _load_calibration(args)
         if camera_matrix is not None:
-            if image_mode and args.scale < 0.999:
-                logger.warning(
-                    "  提供了内参但 scale=%.2f：内参对应的是原始分辨率，"
-                    "请改用 --scale 1.0 或自行缩放内参", args.scale)
+            _kmsg = check_intrinsics_resolution(camera_matrix, w, h)
+            if _kmsg is not None:
+                if args.scale < 0.999:
+                    logger.warning(
+                        "  提供了内参但 scale=%.2f：%s", args.scale, _kmsg)
+                    logger.warning(
+                        "  也可改用 --scale 1.0 直接使用原分辨率。")
+                else:
+                    logger.warning("  %s", _kmsg)
             logger.info("使用给定内参: fx=%.2f fy=%.2f cx=%.2f cy=%.2f",
                         camera_matrix[0, 0], camera_matrix[1, 1],
                         camera_matrix[0, 2], camera_matrix[1, 2])
@@ -502,6 +508,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
     import signal
 
     dense_result = None
+    dense_exit = 0
     if enable_dense:
         logger.info("[3/%d] 正在稠密重建...", n_steps)
         t0 = time.time()
@@ -515,8 +522,9 @@ def run_pipeline(args: argparse.Namespace) -> None:
         try:
             from dense import dense_reconstruct, DenseConfig, DenseAbortedError
         except ImportError as e:
-            logger.warning("无法导入稠密模块 dense.py: %s，跳过稠密重建", e)
+            logger.warning("无法导入稠密模块 dense.py: %s，稠密重建未执行", e)
             enable_dense = False
+            dense_exit = 2
             n_steps = 3
         else:
             if sfm_result is not None and sfm_result.keyframes:
@@ -568,8 +576,10 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 logger.info("稠密重建已中断，缓存已保存到 %s/dense_pairs", workdir)
                 logger.info("继续导出稀疏结果……")
                 dense_result = None
+                dense_exit = 130
             except Exception as e:
                 logger.warning("稠密重建失败: %s", e)
+                dense_exit = 2
             finally:
                 signal.signal(signal.SIGINT, _old_sigint)
 
@@ -627,7 +637,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     total = time.time() - overall_start
     logger.info("=" * 60)
-    logger.info("完成！输出目录: %s", os.path.abspath(output_dir))
+    if dense_exit:
+        logger.error(
+            "稀疏结果已导出，但稠密重建未完成（%s），退出码 %d",
+            "用户中断" if dense_exit == 130 else "失败", dense_exit)
+        logger.error("输出目录: %s", os.path.abspath(output_dir))
+    else:
+        logger.info("完成！输出目录: %s", os.path.abspath(output_dir))
     logger.info("总耗时: %.1fs", total)
     if _cache_stats is not None:
         try:
@@ -642,6 +658,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
         except Exception as e:
             logger.debug("读取帧缓存统计失败: %s", e)
     logger.info("=" * 60)
+    if dense_exit:
+        sys.exit(dense_exit)
 
 
 def cli(argv: list[str] = None) -> None:
@@ -665,6 +683,12 @@ def cli(argv: list[str] = None) -> None:
         sys.exit(1)
     if args.dist_coeffs and not os.path.isfile(args.dist_coeffs):
         logger.error("畸变系数文件不存在: %s", args.dist_coeffs)
+        sys.exit(1)
+    if args.dist_coeffs and not args.camera_matrix:
+        logger.error("--dist-coeffs 必须与 --camera-matrix 同时提供。")
+        logger.error(
+            "单独给畸变系数不会用于 SfM 去畸变，反而会关闭自标定；"
+            "但畸变仍会传给稠密阶段，造成稀疏与稠密的相机模型不一致。")
         sys.exit(1)
 
     run_pipeline(args)

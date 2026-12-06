@@ -160,10 +160,10 @@ ROT_EDGE_WEIGHT = 100.0
 
 _warned_keys: Set[str] = set()
 
-# ---- T0 只读诊断（G1 批次）----
+# ---- 只读诊断（SFM_DBG_T0）----
 # SFM_DBG_T0=1 时额外输出年龄 / 归属 / 触发原因等诊断日志；只读，不改变任何行为。
 _DBG_T0 = os.environ.get("SFM_DBG_T0", "0").strip() not in ("", "0")
-# G3-36：自标定第一遍中，f 稳定后一次性刷新 rel 分支用的 K_init；默认开（2026-12-05 采纳）。
+# 自标定第一遍中，f 稳定后一次性刷新 rel 分支用的 K_init；默认开。
 # 置 SFM_REL_K_REFRESH=0 可回到旧行为。
 _REL_K_REFRESH_ON = os.environ.get("SFM_REL_K_REFRESH", "1").strip() not in ("", "0")
 # gauge 轴的跨调用历史，仅用于 [dbg-gauge] 日志；estimate_poses 每遍入口清空。
@@ -1861,7 +1861,7 @@ def bundle_adjustment(keyframe_ids, map_points, frames, focal, fy, cx, cy,
         gauge_a, gauge_b = sorted_kfs[0], sorted_kfs[1]
 
     # 全局 BA 的 7-DOF Sim3 gauge：固定 gauge_a 的 6 维 + gauge_b 沿基线主轴的一维平移。
-    # 全固定两部相机会多钉 5 个约束，位姿有微小不一致时会把全局 BA 钉死并在内部攒应力（曾试 t_b 取轴：`GAUGE-1121` 整档变差，已回退）。
+    # 全固定两部相机会多钉 5 个约束，位姿有微小不一致时会把全局 BA 钉死并在内部攒应力。
     _gauge_7dof = bool(is_global and not fixed_kfs)
     _gauge_axis = -1
     if _gauge_7dof:
@@ -2608,70 +2608,14 @@ def _global_refine(map_points, frames, focal, fy, cx, cy,
                      len(complete_frames or []),
                      sum(1 for f in frames.values() if f.pose is not None),
                      len(map_points))
-    # 合并验证 + BA 前删负深度（固定开启）
+    # 合并验证固定开启；负深度在 BA 残差与 BA 后过滤中处理
     _merge_validate = True
-    _neg_depth_pre = True
-    _refine_loop = (os.environ.get("SFM_REFINE_LOOP", "0").strip()
-                    not in ("", "0"))
     all_registered = _registered_ba_frames(frames, map_points)
     if len(all_registered) < 2:
         return focal, fy, cx, cy, k1
     window = all_registered[-max(10, covis_neighbors):]
     if len(window) >= 2:
         _em_reassign_local(window, map_points, frames, focal, fy, cx, cy)
-    if _refine_loop:
-        # 先清理再解：补 track → 重三角化 → 合并验证，再 BA ↔ 过滤最多 2 轮；
-        # 删除量 <0.1% 或平均重投影变化 <5e-4 早停。
-        K = _build_K(focal, fy, cx, cy)
-        if complete_frames:
-            _complete_tracks(complete_frames, frames, map_points, K, reproj_thresh)
-        _retriangulate_multiview(map_points, frames, K, min_obs=MULTIVIEW_MIN_OBS)
-        _merge_map_points(map_points, frames, norm_type, K=K, k1=k1,
-                          validate=_merge_validate)
-        prev_err = None
-        for _rnd in range(2):
-            if _neg_depth_pre:
-                # 只剔负深度 / 无位姿观测（阈值放大到 1e9），不动重投影过滤
-                filter_observations(map_points, frames, focal, fy, cx, cy,
-                                    thresh_px=1e9, tag=tag + "-pre")
-            state = {"success": False}
-            focal, fy, cx, cy, k1 = bundle_adjustment(
-                all_registered, map_points, frames, focal, fy, cx, cy,
-                optimize_points=True, reproj_thresh=reproj_thresh,
-                image_size=image_size, is_global=True,
-                focal_init=focal_init, optimize_principal=False,
-                fix_focal=fix_focal, _state=state,
-                max_iter=max_iter, em_iters=em_iters,
-                focal_prior=(focal if focal_prior_sigma > 0 else None),
-                focal_prior_sigma=focal_prior_sigma,
-                k1=k1, optimize_k1=optimize_k1,
-            )
-            if not state.get("success"):
-                break
-            n_before = sum(p.obs_count for p in map_points)
-            filter_observations(map_points, frames, focal, fy, cx, cy,
-                                ba_pt_ids=state.get("ba_pt_ids"), tag=tag)
-            n_after = sum(p.obs_count for p in map_points)
-            poses_by_frame = {k: f.pose for k, f in frames.items()
-                              if f.pose is not None}
-            mean_err, _, _ = _compute_point_errors(
-                map_points, poses_by_frame, focal, fy, cx, cy)
-            finite = mean_err[np.isfinite(mean_err)]
-            cur = float(finite.mean()) if finite.size else 0.0
-            removed_frac = (n_before - n_after) / max(n_before, 1)
-            if _DBG_T0:
-                logger.debug("[dbg-refine-stop] rnd=%d mean=%.5f med=%.5f "
-                             "prev=%s removed_frac=%.2e",
-                             _rnd, cur,
-                             float(np.median(finite)) if finite.size else -1.0,
-                             "-" if prev_err is None else f"{prev_err:.5f}",
-                             removed_frac)
-            if prev_err is not None and (
-                    removed_frac < 1e-3
-                    or abs(prev_err - cur) <= 5e-4 * max(cur, 1e-12)):
-                break
-            prev_err = cur
-        return focal, fy, cx, cy, k1
     state = {"success": False}
     focal, fy, cx, cy, k1 = bundle_adjustment(
         all_registered, map_points, frames, focal, fy, cx, cy,
@@ -5278,12 +5222,6 @@ def _local_ba_refinement(window, map_points, frames, focal, fy, cx, cy,
     success_any = False
     window_set = set(window)
     _n_reg_all = sum(1 for _fr in frames.values() if _fr.pose is not None)
-    # 内参 gating（内部开关 SFM_LOCAL_BA_INTR，默认关）：共享内参被所有帧共同约束，
-    # 窗口只覆盖一小部分帧时放开 f / k1 会跟着局部几何漂，只有覆盖全部帧才允许放开。
-    _intr_gated = False
-    if os.environ.get("SFM_LOCAL_BA_INTR", "0").strip() not in ("", "0"):
-        _n_registered = _n_reg_all
-        _intr_gated = len(window_set) < _n_registered
     def _collect_window_state():
         """按当前 feat_map 重取窗口点与外锚帧。
 
@@ -5326,8 +5264,8 @@ def _local_ba_refinement(window, map_points, frames, focal, fy, cx, cy,
             _extra_obs = _extra_obs[:8000]
         # 有外部观测时不再冻住窗口点，只固定窗口外帧。
         _fixed_pts_arg = None if _extra_obs else fixed_pts
-        _fix_focal_now = fix_focal or _intr_gated
-        _opt_k1_now = optimize_k1 and not _intr_gated
+        _fix_focal_now = fix_focal
+        _opt_k1_now = optimize_k1
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug("[dbg-lba] round=%d/%d window=%d pts=%d fixed_kfs=%d "
                          "fixed_pts=%s extra_obs=%d fix_focal=%s opt_k1=%s cov=%d/%d",
@@ -5883,12 +5821,12 @@ def _visibility_pyramid_score(uv, width, height, num_levels=6):
 
 def _choose_next_frame(pending, frames, seeds, norm_type, match_dist, cache,
                        rng=None, tie_band=0, stats=None, score_mode="match",
-                       img_size=None, trials=None, max_trials=0, min_vis=0,
+                       img_size=None,
                        sel_info=None, cache_src=None, cache_step=None):
     """从待处理帧里挑下一张：在已注册帧 ±3 内按 score_mode 选，并列按索引取最小。
 
     `match` / `visible` / `pyramid`（默认）分别用最近帧匹配数、可见 3D 点数、
-    6 层可见性金字塔覆盖分；`trials`/rng 非空时分别进入注册重试与并列随机模式。
+    6 层可见性金字塔覆盖分；`rng` 非空时进入并列随机模式。
     sel_info / cache_src / cache_step 只用于 T0 诊断，不改变选择结果。
     """
     def _mark(kind, chosen=None, score=-1.0, n_vis=None, tied=None):
@@ -5908,33 +5846,19 @@ def _choose_next_frame(pending, frames, seeds, norm_type, match_dist, cache,
         _mark("no_reg", min(pending))
         return min(pending)
     reg_set = set(reg)
-    # 重试模式：超出次数上限的帧不再进入候选（正常路径在收回时就已剔除）
-    eligible = pending
-    if trials is not None and max_trials > 0:
-        eligible = {j for j in pending if int(trials.get(j, 0)) < max_trials}
-        if not eligible:
-            _mark("none_trials")
-            return None
-    near = [j for j in eligible
+    near = [j for j in pending
             if j not in reg_set and any((j - d) in reg_set or (j + d) in reg_set
                                         for d in range(1, 4))]
     if not near:
         # 链条断了：按到种子帧的距离往外扩，避免所有帧都挤在远端。
-        # 重试模式先挑没试过的帧，免得同一帧一口气把重试次数用完。
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[dbg-order] 无相邻候选：pending=%d eligible=%d 按种子距离扩展",
-                         len(pending), len(eligible))
-        if trials is not None:
-            _chosen = min(eligible, key=lambda j: (int(trials.get(j, 0)),
-                                                   min(abs(j - s) for s in seeds), j))
-            _mark("nnear", _chosen)
-            return _chosen
+            logger.debug("[dbg-order] 无相邻候选：pending=%d 按种子距离扩展",
+                         len(pending))
         _chosen = min(pending, key=lambda j: (min(abs(j - s) for s in seeds), j))
         _mark("nnear", _chosen)
         return _chosen
     scored = []
     for j in near:
-        t = 0 if trials is None else int(trials.get(j, 0))
         n_vis = None
         if score_mode in ("visible", "pyramid"):
             ids = _visible_3d_keypoints(j, frames, reg, norm_type, match_dist, cache,
@@ -5959,29 +5883,18 @@ def _choose_next_frame(pending, frames, seeds, norm_type, match_dist, cache,
                 score = len(_match_ratio_absolute(frames[k].desc, frames[j].desc,
                                                   norm_type, match_dist))
                 cache[key] = score
-            if min_vis > 0:
-                # 门限只在重试模式下开启；match 模式本身不需要可见集合
-                n_vis = len(_visible_3d_keypoints(j, frames, reg, norm_type,
-                                                  match_dist, cache,
-                                                  src=cache_src,
-                                                  cache_step=cache_step))
-        deferred = 1 if (min_vis > 0 and (n_vis is None or n_vis < min_vis)) else 0
-        scored.append((j, score, t, deferred))
+        scored.append((j, score))
     if not scored:
-        _chosen = min(eligible)
+        _chosen = min(pending)
         _mark("near_noscore", _chosen)
         return _chosen
     best_j, best_score = None, -1.0
-    if trials is not None:
-        scored.sort(key=lambda x: (x[3], 1 if x[2] > 0 else 0, -x[1], x[2], x[0]))
-        best_j, best_score = scored[0][0], scored[0][1]
-    else:
-        for j, score, _t, _d in scored:
-            if score > best_score or (
-                    score_mode in ("visible", "pyramid") and score == best_score
-                    and (best_j is None or j < best_j)):
-                best_j, best_score = j, score
-    _tied = [j for j, s, _t, _d in scored if s == best_score]
+    for j, score in scored:
+        if score > best_score or (
+                score_mode in ("visible", "pyramid") and score == best_score
+                and (best_j is None or j < best_j)):
+            best_j, best_score = j, score
+    _tied = [j for j, s in scored if s == best_score]
     _nvis = None
     if _dbg_t0() and best_j is not None:
         _nvis = len(_visible_3d_keypoints(best_j, frames, reg, norm_type,
@@ -5990,13 +5903,13 @@ def _choose_next_frame(pending, frames, seeds, norm_type, match_dist, cache,
     _mark("near", best_j, best_score, n_vis=_nvis, tied=_tied)
     if logger.isEnabledFor(logging.DEBUG):
         _top = sorted(scored, key=lambda x: (-x[1], x[0]))[:3]
-        _band_n = (sum(1 for _j, _s, _t, _d in scored if _s >= best_score - tie_band)
+        _band_n = (sum(1 for _j, _s in scored if _s >= best_score - tie_band)
                    if rng is not None else 0)
         logger.debug("[dbg-order] near=%d best=%d score=%.1f band=%d top=%s",
                      len(near), int(best_j), best_score, _band_n,
-                     [(int(j), round(float(s), 1)) for j, s, _t, _d in _top])
+                     [(int(j), round(float(s), 1)) for j, s in _top])
     if rng is not None and tie_band >= 0:
-        band = [j for j, s, _t, _d in scored if s >= best_score - tie_band]
+        band = [j for j, s in scored if s >= best_score - tie_band]
         if stats is not None:
             stats["calls"] = stats.get("calls", 0) + 1
             stats["multi"] = stats.get("multi", 0) + (1 if len(band) > 1 else 0)
@@ -6139,7 +6052,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
         rot_edge_weight = ROT_EDGE_WEIGHT
     if pose_outlier_deg is None:
         pose_outlier_deg = POSE_OUTLIER_DEG
-    # SFM_ORDER=seq 可退回原来的「按索引顺序处理」，用于 A/B
+    # SFM_ORDER=seq 可退回原来的「按索引顺序处理」，用于顺序对比
     _dyn_order = os.environ.get("SFM_ORDER", "dyn") != "seq"
     # 多起点评测（内部）：只重排初始对候选，默认全 0 时与旧行为逐位一致。
     # 在函数内读取，自标定第二 / 三遍的递归调用会自动继承。
@@ -6195,18 +6108,11 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     logger.info("[tri] 阈值：初始化 %.0f° / 点过滤 %.1f° / 局部选窗 %.0f°",
                 _RUNTIME_CFG.init_min_parallax_deg,
                 _RUNTIME_CFG.filter_min_tri_angle_deg, _local_win_deg)
-    # 清理：合并验证 + BA 前删负深度固定开启；全局精化循环仍是实验开关。
+    # 清理：合并验证固定开启；负深度在 BA 残差与 BA 后过滤中处理。
     _merge_validate_on = True
-    logger.info("[clean] 合并验证 + BA 前删负深度：固定开启")
-    _refine_loop_on = (os.environ.get("SFM_REFINE_LOOP", "0").strip()
-                       not in ("", "0"))
-    if _refine_loop_on:
-        logger.info("[clean] 全局精化循环：先补/合并/重三角化，再 BA<->过滤 最多 2 轮")
-    # 局部 BA 内参 gating 仍是实验开关
-    if os.environ.get("SFM_LOCAL_BA_INTR", "0").strip() not in ("", "0"):
-        logger.info("[ba-intr] 局部 BA gating：窗口未覆盖全部已注册帧时固定 f / k1")
+    logger.info("[clean] 合并验证：固定开启（负深度在 BA 残差 / BA 后过滤中处理）")
     if _REL_K_REFRESH_ON:
-        logger.info("[rel-k-refresh] 开启：自标定第一遍 f 稳定后一次性重建 K_init（G3-36）")
+        logger.info("[rel-k-refresh] 开启：自标定第一遍 f 稳定后一次性重建 K_init")
     # 全局 BA 固定用 7-DOF Sim3 gauge
     logger.info("[gauge] 全局 BA 用 7-DOF Sim3 gauge：一机全固定，"
                 "另一机只固定基线主轴的一维平移")
@@ -6216,27 +6122,6 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     # Create–Continue–Complete 语义：Complete 只在最终模型上跑一次。
     logger.info("[stages] Complete 只在最终一遍执行（第一遍跳过输出装配）")
     cfg = _RUNTIME_CFG
-    # 注册重试（内部）：默认关，失败帧计数未到上限就放回池里，等地图变大再试。
-    # 复放模式下强制关闭，保证每条序列只出队一次。
-    _reg_trials_max = max(0, int(os.environ.get("SFM_REG_TRIALS", "0") or 0))
-    _reg_retry_on = bool(_reg_trials_max) and _dyn_order and _order_seq is None
-    _reg_min_vis = 0
-    _reg_min_vis_src = ""
-    if _reg_retry_on:
-        _reg_min_vis_env = os.environ.get("SFM_REG_MIN_VIS", "").strip()
-        if _reg_min_vis_env == "":
-            _reg_min_vis = int(cfg.pnp_min_inliers)
-            _reg_min_vis_src = "cfg.pnp_min_inliers"
-        else:
-            _reg_min_vis = max(0, int(_reg_min_vis_env))
-            _reg_min_vis_src = "SFM_REG_MIN_VIS"
-        logger.info("[order] 注册重试: 每帧最多 %d 次，可见点门限 %d（%s）",
-                    _reg_trials_max, _reg_min_vis, _reg_min_vis_src)
-    elif _reg_trials_max and _order_seq is not None:
-        logger.warning("[order] SFM_ORDER_SEQ 生效，忽略 SFM_REG_TRIALS=%d",
-                       _reg_trials_max)
-    _reg_trials = {}
-    _reg_requeued = 0
     # 三角化角判据固定为 max：存在一对角度 >= 阈值即可。
     logger.info("[tri] 三角化角判据: max（存在一对 >= 阈值即可）")
 
@@ -6392,8 +6277,8 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     # 初始对注册完就以当前帧数 / 点数为基准；从 0 起步会让增长触发永远命中不了。
     last_global_ba_n_kf = len(keyframes)
     last_global_ba_n_pts = len(map_points)
-    # G3-36：K_init 是初始化时的焦距快照；自标定第一遍里 f 会从 1920 一路收敛到
-    # ≈1333，rel 分支却始终用 1920（G1 实测 dK 中位 +44%）。开关打开时，等 f 连续
+    # K_init 是初始化时的焦距快照；自标定第一遍里 f 会从 1920 一路收敛到
+    # ≈1333，rel 分支却始终用 1920（实测 dK 中位约 +44%）。开关打开时，等 f 连续
     # 10 个处理帧相对变化 <0.5% 后重建一次 K_init，之后不再刷新。
     _rel_k_done = not (_REL_K_REFRESH_ON and _pass == 1 and self_calibrate)
     _rel_k_fx_prev = float(focal0)
@@ -6438,9 +6323,6 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                                    rng=_order_rng, tie_band=_order_band,
                                    stats=_order_stats, score_mode=_next_score,
                                    img_size=(w, h),
-                                   trials=_reg_trials if _reg_retry_on else None,
-                                   max_trials=_reg_trials_max,
-                                   min_vis=_reg_min_vis,
                                    sel_info=_sel_info if _DBG_T0 else None,
                                    cache_src=_vis_src,
                                    cache_step=(_order_step_i[0]
@@ -6702,13 +6584,6 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
             _last_sel.clear()
         if not has_pose or frame.pose is None:
             frame.status = FrameStatus.LOST
-            if _reg_retry_on:
-                # 不立刻出局：地图变大后同一帧可能就能对上，计数未到上限就放回池里。
-                _n_try = _reg_trials.get(i, 0) + 1
-                _reg_trials[i] = _n_try
-                if _n_try < _reg_trials_max:
-                    _order_pending.add(i)
-                    _reg_requeued += 1
             continue
         last_kf = keyframes[-1]
         last_kf_pose = frames[last_kf].pose
@@ -6935,18 +6810,11 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     if _dbg_frame_s is not None:
         _dbg_s = _dbg_frame_s
 
-    if _reg_retry_on:
-        logger.info("[reg] 主循环尝试 %d 次（重试 %d 次）：注册 %d；"
-                    "rel %d / PnP %d / 重定位 %d / rel-only %d；失败原因 %s",
-                    reg_total, _reg_requeued, reg_ok_count,
-                    reg_rel_ok, reg_pnp_ok, reg_reloc_ok, reg_rel_only,
-                    reg_fail_reasons if reg_fail_reasons else "无")
-    else:
-        logger.info("[reg] 主循环处理 %d 帧：注册 %d；rel %d / PnP %d / 重定位 %d / rel-only %d；"
-                    "失败原因 %s",
-                    reg_total, reg_ok_count, reg_rel_ok, reg_pnp_ok, reg_reloc_ok,
-                    reg_rel_only,
-                    reg_fail_reasons if reg_fail_reasons else "无")
+    logger.info("[reg] 主循环处理 %d 帧：注册 %d；rel %d / PnP %d / 重定位 %d / rel-only %d；"
+                "失败原因 %s",
+                reg_total, reg_ok_count, reg_rel_ok, reg_pnp_ok, reg_reloc_ok,
+                reg_rel_only,
+                reg_fail_reasons if reg_fail_reasons else "无")
     if _DBG_T0:
         logger.info("[reg-stage] 各阶段失败计数 %s",
                     reg_stage_fail if reg_stage_fail else "无")

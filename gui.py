@@ -63,6 +63,7 @@ except ImportError:
 from poses import estimate_poses, CameraPose, FrameStatus
 from exporter import (
     intr_from_K,
+    check_intrinsics_resolution,
     write_ply,
     write_cameras_txt,
     write_intrinsics_json,
@@ -997,6 +998,11 @@ class PipelineWorker(QThread):
                         self._log(f"  [WARN] 读取畸变系数失败: {e}")
                 if camera_matrix is None:
                     self._log("  [WARN] 手动内参模式但没有可用的相机矩阵，退回自动")
+                    if dist_coeffs is not None:
+                        self._log(
+                            "  [WARN] 畸变系数缺少相机矩阵，已忽略；"
+                            "两者必须成对提供")
+                        dist_coeffs = None
 
             focal_guess = None
             if camera_matrix is not None:
@@ -1006,6 +1012,9 @@ class PipelineWorker(QThread):
                     f"cy={camera_matrix[1, 2]:.1f}")
                 if dist_coeffs is not None:
                     self._log(f"  使用给定畸变系数: {np.asarray(dist_coeffs).size} 个")
+                _kmsg = check_intrinsics_resolution(camera_matrix, w, h)
+                if _kmsg is not None:
+                    self._log(f"  [WARN] {_kmsg}")
             elif c.get("use_focal_guess"):
                 focal_guess = float(max(w, h))
                 fov_deg = 2.0 * np.degrees(np.arctan(max(w, h) / (2.0 * focal_guess)))
@@ -1599,6 +1608,10 @@ class MainWindow(QMainWindow):
                 self.max_frames_spin.setRange(10, 500)
                 self.max_frames_spin.setValue(200)
 
+        # 与 CLI 保持一致：视频默认 0.5，图片集默认 1.0（直接引用原图，不解码缩放）
+        if hasattr(self, "scale_spin") and prev != image_mode:
+            self.scale_spin.setValue(1.0 if image_mode else 0.5)
+
         # 切换类型后原路径多半失效，清掉避免误用
         if prev != image_mode:
             self.source_edit.clear()
@@ -1718,8 +1731,9 @@ class MainWindow(QMainWindow):
         self._frame_form = f1
         self._video_only_rows = (0, 1, 3)
         self.scale_spin.setToolTip(
-            "视频：抽帧后的缩放比例。\n"
-            "图片集：<1 时会解码缩放并写入工作目录；=1 时直接引用原图。"
+            "视频：抽帧后的缩放比例，默认 0.5。\n"
+            "图片集：默认 1.0，直接引用原图；<1 时会解码缩放并写入工作目录。\n"
+            "手动内参必须与最终帧分辨率对应（缩放后需同步缩放 fx/fy/cx/cy）。"
         )
 
         # ---- 相机位姿估算 ----
@@ -1781,8 +1795,9 @@ class MainWindow(QMainWindow):
         self.intr_mode_combo.addItems(["自动（EXIF → 启发式）", "手动指定"])
         self.intr_mode_combo.setToolTip(
             "相机内参来源。\n"
-            "自动：优先读 EXIF 的 35mm 等效焦距；没有 EXIF 时用 1.2×长边的启发值。\n"
-            "手动：指定内参矩阵 .npy 和畸变系数 .npy（有标定时精度最好）。")
+            "自动：勾选「初始焦距猜测」时用 1.0×长边；否则优先读 EXIF 的 35mm 等效焦距，"
+            "没有 EXIF 时用 1.2×长边的启发值。\n"
+            "手动：指定内参矩阵 .npy；畸变系数 .npy 可选，但必须同时提供内参矩阵。")
         self.intr_mode_combo.currentTextChanged.connect(self._sync_intrinsics_ui)
 
         cl.addWidget(self._make_step_header("相机位姿估算"))
