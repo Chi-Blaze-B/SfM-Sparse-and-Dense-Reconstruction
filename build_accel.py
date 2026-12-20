@@ -1,4 +1,4 @@
-"""用 MinGW gcc 编译可选的 Cython 加速模块；发布包自带预编译 pyd，只有涉及重编时才需要。"""
+"""用 MinGW gcc 编译 Cython 加速模块；仓库自带预编译 pyd，只有需要重编时才用。"""
 
 import shutil
 import subprocess

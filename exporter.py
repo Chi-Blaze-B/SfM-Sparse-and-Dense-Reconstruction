@@ -2,11 +2,11 @@
 
 import json
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence
 
 import numpy as np
 
-from poses import CameraIntrinsics, CameraPose
+from poses import CameraIntrinsics, CameraPose, FrameStatus
 
 
 # ---- 纯函数 ----
@@ -167,3 +167,100 @@ def write_intrinsics_json(path, K: np.ndarray, w: int, h: int) -> None:
         "image_height": int(h),
     }
     Path(path).write_text(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+# ---- 覆盖与重投影报告（sfm_report.json 附加字段，只读）----
+def _runs_of(indices: Sequence[int]) -> List[List[int]]:
+    """把升序索引压成连续区段 [[start, end], ...]。"""
+    runs: List[List[int]] = []
+    for i in indices:
+        if runs and i == runs[-1][1] + 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    return runs
+
+
+def coverage_report(poses: Sequence[Optional[CameraPose]],
+                    frame_status: Optional[Sequence[str]] = None,
+                    *, segment: int = 16) -> dict:
+    """逐帧覆盖明细：未注册清单（含连续区段）、lost/relocated、分段覆盖率。"""
+    n = len(poses)
+    unregistered = [i for i, p in enumerate(poses) if p is None]
+    lost: List[int] = []
+    relocated: List[int] = []
+    if frame_status is not None:
+        m = min(n, len(frame_status))
+        lost = [i for i in range(m)
+                if frame_status[i] in (FrameStatus.LOST, FrameStatus.INVALID)]
+        relocated = [i for i in range(m)
+                     if frame_status[i] == FrameStatus.RELOCATED]
+    segments = []
+    for start in range(0, n, segment):
+        end = min(start + segment, n)
+        reg = sum(1 for p in poses[start:end] if p is not None)
+        total = end - start
+        segments.append({
+            "start": start,
+            "end": end - 1,
+            "registered": reg,
+            "total": total,
+            "rate": round(reg / total, 4) if total else 0.0,
+        })
+    num_registered = n - len(unregistered)
+    return {
+        "num_frames": n,
+        "num_registered": num_registered,
+        "registration_rate": (round(num_registered / n, 4) if n else 0.0),
+        "unregistered": unregistered,
+        "unregistered_runs": _runs_of(unregistered),
+        "lost": lost,
+        "relocated": relocated,
+        "segment_size": int(segment),
+        "segments": segments,
+    }
+
+
+def reprojection_stats(K, xyz, poses, obs_per_point) -> dict:
+    """按全部有效观测统计像素重投影误差分位（mean / median / p90 / p99 / max）。"""
+    if xyz is None or obs_per_point is None:
+        return {}
+    K = np.asarray(K, dtype=np.float64)
+    xyz = np.asarray(xyz, dtype=np.float64)
+    errs: List[float] = []
+    for pi, obs in enumerate(obs_per_point):
+        if pi >= len(xyz) or not np.isfinite(xyz[pi]).all():
+            continue
+        X = xyz[pi].reshape(3)
+        for (fi, _ki, u, v) in obs:
+            if fi >= len(poses) or poses[fi] is None:
+                continue
+            P = poses[fi]
+            Xc = (np.asarray(P.R, dtype=np.float64) @ X
+                  + np.asarray(P.t, dtype=np.float64).reshape(3))
+            if Xc[2] <= 1e-9:
+                continue
+            uv = K @ Xc
+            errs.append(float(np.hypot(uv[0] / uv[2] - u,
+                                       uv[1] / uv[2] - v)))
+    if not errs:
+        return {"num_observations": 0}
+    e = np.asarray(errs, dtype=np.float64)
+    return {
+        "num_observations": int(e.size),
+        "mean": round(float(e.mean()), 6),
+        "median": round(float(np.median(e)), 6),
+        "p90": round(float(np.percentile(e, 90)), 6),
+        "p99": round(float(np.percentile(e, 99)), 6),
+        "max": round(float(e.max()), 6),
+    }
+
+
+def report_extras(poses, K, xyz, obs_per_point,
+                  frame_status: Optional[Sequence[str]] = None,
+                  *, segment: int = 16) -> dict:
+    """sfm_report.json 的覆盖 / 重投影附加字段（不改动任何计算）。"""
+    return {
+        "coverage": coverage_report(poses, frame_status, segment=segment),
+        "reprojection_px": reprojection_stats(K, xyz, poses, obs_per_point),
+    }

@@ -21,6 +21,7 @@ from exporter import (
     write_ply,
     write_cameras_txt,
     write_intrinsics_json,
+    report_extras,
 )
 import frame_meta
 
@@ -153,6 +154,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pose-outlier-deg", type=float, default=None,
         help="位姿校验阈值：与邻居的最小相对旋转偏差（默认 12°）；0 关闭",
+    )
+    parser.add_argument(
+        "--ba-threads", type=int, default=1,
+        help="Ceres 求解线程数（默认 1；Python 回调下单线程最快，>1 更慢且结果可能不同）",
+    )
+    parser.add_argument(
+        "--feat-workers", type=int, default=0,
+        help="特征提取并行进程数；0 表示按物理核与可用内存自动决定",
+    )
+    parser.add_argument(
+        "--no-accel", action="store_true",
+        help="关闭 Cython 加速内核，全部使用纯 Python 实现（结果一致，慢约 1/3）",
+    )
+    parser.add_argument(
+        "--pnp-probe", action="store_true",
+        help="开启 PnP 失败帧只读诊断探针（输出 [pnp-probe] 日志，不改变结果）",
     )
 
     return parser
@@ -303,6 +320,12 @@ def run_pipeline(args: argparse.Namespace) -> None:
         frame_meta.write_meta(meta_path, current_meta)
         logger.info("已提取 %d 帧（耗时 %.1fs）", len(frame_paths), time.time() - t0)
 
+    # 帧已重新准备（首次运行或缓存失配）：下游位姿 / 点云 / 稠密帧对一律作废，
+    # 否则步骤 2 会按文件存在性把旧快照套到新帧上。
+    if not can_reuse_frames:
+        for name in frame_meta.invalidate_downstream(workdir):
+            logger.info("  🗑  已删除过期文件 %s", name)
+
     if len(frame_paths) < 2:
         logger.error("至少需要 2 帧。")
         sys.exit(1)
@@ -357,22 +380,78 @@ def run_pipeline(args: argparse.Namespace) -> None:
     cached_frame_status = None
     cached_dist = None
 
-    if intrinsics_file.exists() and poses_file.exists() and sparse_file.exists():
+    # 位姿阶段的输入同样决定快照是否可用；frame_meta 只记录抽帧参数。
+    current_pose_params = {
+        "no_loop": bool(args.no_loop),
+        "no_pgo": bool(args.no_pgo),
+        "enable_global_matching": bool(args.enable_global_matching),
+        "no_self_calibrate": bool(args.no_self_calibrate),
+        "self_calib_iter": bool(args.self_calib_iter),
+        "rot_edge_weight": args.rot_edge_weight,
+        "pose_outlier_deg": args.pose_outlier_deg,
+        "use_focal_guess": bool(args.use_focal_guess),
+        "camera_matrix": (os.path.abspath(args.camera_matrix)
+                          if args.camera_matrix else None),
+        "dist_coeffs": (os.path.abspath(args.dist_coeffs)
+                        if args.dist_coeffs else None),
+        "ba_threads": int(args.ba_threads),
+        "feat_workers": int(args.feat_workers),
+        "use_accel": not bool(args.no_accel),
+        "pnp_probe": bool(args.pnp_probe),
+    }
+    _pose_param_defaults = {
+        "ba_threads": 1, "feat_workers": 0,
+        "use_accel": True, "pnp_probe": False,
+    }
+
+    reuse_snapshot = (intrinsics_file.exists() and poses_file.exists()
+                      and sparse_file.exists())
+    cached_meta = {}
+    if reuse_snapshot:
+        if sfm_meta_path.exists():
+            try:
+                cached_meta = json.loads(sfm_meta_path.read_text())
+                if not isinstance(cached_meta, dict):
+                    cached_meta = {}
+            except Exception as e:
+                logger.warning("读取 sfm_meta.json 失败: %s", e)
+                cached_meta = {}
+
+        cached_pose_params = cached_meta.get("pose_params")
+        if cached_pose_params is None:
+            logger.warning(
+                "  旧快照缺少位姿参数记录，无法校验 --no-loop / --no-pgo 等；"
+                "如需确保一致，请删除 %s 下的 intrinsics.npy / poses.npy / "
+                "sparse_points.npy 后重跑", workdir)
+        elif not isinstance(cached_pose_params, dict):
+            logger.warning("  旧快照的位姿参数记录格式异常，忽略快照")
+            reuse_snapshot = False
+        else:
+            pose_diff = [
+                f"{k} {cached_pose_params.get(k, _pose_param_defaults.get(k))} → {v}"
+                for k, v in current_pose_params.items()
+                if (cached_pose_params.get(k, _pose_param_defaults.get(k)) != v)
+            ]
+            if pose_diff:
+                logger.warning(
+                    "  位姿参数变化（%s），忽略旧快照并重新估计位姿",
+                    "; ".join(pose_diff))
+                reuse_snapshot = False
+                for name in frame_meta.invalidate_downstream(workdir):
+                    logger.info("  🗑  已删除过期文件 %s", name)
+
+    if reuse_snapshot:
         K = np.load(intrinsics_file)
         sparse_points = np.load(sparse_file)
         poses = load_poses(np.load(poses_file))
         if len(poses) > len(frame_paths):
             poses = poses[:len(frame_paths)]
 
-        if sfm_meta_path.exists():
-            try:
-                _m = json.loads(sfm_meta_path.read_text())
-                cached_keyframes = _m.get("keyframes")
-                cached_loop_closures = [tuple(x) for x in _m.get("loop_closures", [])]
-                cached_frame_status = _m.get("frame_status")
-                cached_dist = _m.get("dist")
-            except Exception as e:
-                logger.warning("读取 sfm_meta.json 失败: %s", e)
+        cached_keyframes = cached_meta.get("keyframes")
+        cached_loop_closures = [
+            tuple(x) for x in cached_meta.get("loop_closures", [])]
+        cached_frame_status = cached_meta.get("frame_status")
+        cached_dist = cached_meta.get("dist")
 
         logger.info(
             "已从 %s 加载 SfM 快照（intrinsics / poses / sparse_points），跳过位姿估计",
@@ -437,6 +516,10 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 self_calib_iter=args.self_calib_iter,
                 rot_edge_weight=args.rot_edge_weight,
                 pose_outlier_deg=args.pose_outlier_deg,
+                ba_threads=args.ba_threads,
+                feat_workers=(args.feat_workers or None),
+                use_accel=not args.no_accel,
+                pnp_probe=args.pnp_probe,
             )
             K = sfm_result.intrinsics.K
             poses = sfm_result.poses
@@ -481,6 +564,8 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 "dist": (None if sfm_result.intrinsics.dist is None
                          else [float(v) for v in
                                np.asarray(sfm_result.intrinsics.dist).ravel()]),
+                # 复用目录时校验位姿阶段参数，避免 --no-loop 等改动被静默忽略
+                "pose_params": current_pose_params,
             }, ensure_ascii=False))
         except Exception as e:
             logger.warning("写入 sfm_meta.json 失败: %s", e)
@@ -511,6 +596,14 @@ def run_pipeline(args: argparse.Namespace) -> None:
     dense_exit = 0
     if enable_dense:
         logger.info("[3/%d] 正在稠密重建...", n_steps)
+        dense_path = output_dir / "dense_points.ply"
+        # 稠密失败 / 中断时不留下上一次的旧文件，避免与本次报告（num_dense_points=0）不一致
+        if dense_path.exists():
+            try:
+                dense_path.unlink()
+                logger.info("已删除旧的稠密点云: %s", dense_path)
+            except OSError as e:
+                logger.warning("无法删除旧的稠密点云 %s: %s", dense_path, e)
         t0 = time.time()
         # 稠密重建会跨帧对反复解码同一帧，这里才是缓存的用武之地。
         if _configure_cache is not None and cache_mb > 0:
@@ -545,8 +638,6 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 voxel_ratio=args.dense_voxel_ratio,
                 fusion_min_views=args.dense_min_views,
             )
-            dense_path = output_dir / "dense_points.ply"
-
             stop_event = threading.Event()
             _old_sigint = signal.getsignal(signal.SIGINT)
 
@@ -630,6 +721,11 @@ def run_pipeline(args: argparse.Namespace) -> None:
             "image_width": int(w),
             "image_height": int(h),
         }
+        report.update(report_extras(
+            poses, K, sparse_points,
+            (sfm_result.obs_per_point if sfm_result is not None else None),
+            (sfm_result.frame_status if sfm_result is not None
+             else cached_frame_status)))
         report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
         logger.info("报告已导出: %s", report_path)
     except Exception as e:

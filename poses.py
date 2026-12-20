@@ -25,26 +25,36 @@ from frame_cache import get_image
 logger = logging.getLogger(__name__)
 
 
-# ---- 可选 Cython 加速 ----
-# 发布包自带 sfm_accel.pyd（无 OpenMP、自包含）；add_dll_directory 仅供自行重编译开
+# ---- Cython 加速（固定流程：始终尝试加载，失败自动回退纯 Python，结果一致）----
+# 仓库自带 sfm_accel.pyd（无 OpenMP、自包含）；add_dll_directory 仅供自行重编译开
 # OpenMP 时查找依赖，失败一律回退纯 Python，结果一致。
 sfm_accel = None
+_ACCEL_MODULE = None
 _ACCEL_DLL_HANDLE = None
-if os.environ.get("SFM_ACCEL", "1") != "0":
-    try:
-        if hasattr(os, "add_dll_directory"):
-            _ACCEL_DLL_HANDLE = os.add_dll_directory(
-                os.path.dirname(os.path.abspath(__file__)))
-        import sfm_accel
-    except Exception as _accel_exc:      # noqa: BLE001 - 任何失败都回退
-        sfm_accel = None
-        logger.debug("sfm_accel 不可用，使用纯 Python 实现: %s", _accel_exc)
+try:
+    if hasattr(os, "add_dll_directory"):
+        _ACCEL_DLL_HANDLE = os.add_dll_directory(
+            os.path.dirname(os.path.abspath(__file__)))
+    import sfm_accel as _accel_module
+    _ACCEL_MODULE = _accel_module
+    sfm_accel = _accel_module
+except Exception as _accel_exc:      # noqa: BLE001 - 任何失败都回退
+    sfm_accel = None
+    logger.debug("sfm_accel 不可用，使用纯 Python 实现: %s", _accel_exc)
 
 # BA 残差内核：首次调用时如果参数布局不符就永久退回纯 Python，避免每次异常开销。
-# SFM_ACCEL_COST=0 只关这一个内核（其余 Cython 加速保留），用于测速对照。
-_ACCEL_COST_OK = bool(sfm_accel is not None
-                      and hasattr(sfm_accel, "reproj_cost_eval")
-                      and os.environ.get("SFM_ACCEL_COST", "1") != "0")
+_ACCEL_COST_AVAILABLE = bool(_ACCEL_MODULE is not None
+                             and hasattr(_ACCEL_MODULE, "reproj_cost_eval"))
+_ACCEL_COST_BROKEN = False
+_ACCEL_COST_OK = bool(_ACCEL_COST_AVAILABLE)
+
+
+def _configure_accel(enabled: bool) -> None:
+    """按 estimate_poses 的 use_accel 配置切换 Cython 内核；关闭时全部走纯 Python。"""
+    global sfm_accel, _ACCEL_COST_OK
+    sfm_accel = _ACCEL_MODULE if enabled else None
+    _ACCEL_COST_OK = bool(enabled and _ACCEL_COST_AVAILABLE
+                          and not _ACCEL_COST_BROKEN)
 
 
 # ---- 1. 模块级常量与状态 ----
@@ -86,8 +96,8 @@ MULTIVIEW_MIN_INLIER_RATIO = 0.6
 ADD_OBS_ERR_SCALE = 3.0
 MAX_OBS_PER_POINT = 10
 # 补观测 / 补 track 的重投影几何门槛（像素）：只按投影半径 + 描述子距离会把约 1/4
-# 的错误绑定放进来，收紧后只接受重投影对得上的关键点。
-TRACK_GATE_PX = float(os.environ.get("SFM_TRACK_GATE", "3.0"))
+# 的错误绑定放进来，收紧后只接受重投影对得上的关键点。固定值。
+TRACK_GATE_PX = 3.0
 
 BASELINE_MIN_POS_RATIO = 0.5
 BASELINE_MIN_ANGLE_DEG = 2.0
@@ -97,8 +107,8 @@ BA_MAX_OBS = 20000
 BA_LOCAL_TRIGGER_EVERY = 1
 BA_EM_ITERS = 3                     # EM 外点迭代次数
 # num_threads 只对 C++ 代价函数有效：Python 的 Evaluate 受 GIL 串行化，
-# 多线程反而更慢（18000 观测实测），故固定 1。
-SOLVER_NUM_THREADS = max(1, int(os.environ.get("SFM_BA_THREADS", "1")))
+# 多线程反而更慢（18000 观测实测），默认 1；由 estimate_poses 的 ba_threads 设置。
+_BA_THREADS = 1
 BA_EM_MIN_WEIGHT = 0.01             # 内点概率下限
 BA_EM_REASSIGN_RATIO = 0.5          # 重关联时误差需低于旧值此比例
 # 局部 BA 焦距软先验宽度（相对 fx）：窗口覆盖不足全图，用极强先验近似固定，
@@ -161,18 +171,46 @@ ROT_EDGE_WEIGHT = 100.0
 _warned_keys: Set[str] = set()
 
 # ---- 只读诊断（SFM_DBG_T0）----
-# SFM_DBG_T0=1 时额外输出年龄 / 归属 / 触发原因等诊断日志；只读，不改变任何行为。
+# 开启 SFM_DBG_T0 后额外输出年龄 / 归属 / 触发原因等诊断日志；只读，不改变任何行为。
 _DBG_T0 = os.environ.get("SFM_DBG_T0", "0").strip() not in ("", "0")
-# 自标定第一遍中，f 稳定后一次性刷新 rel 分支用的 K_init；默认开。
-# 置 SFM_REL_K_REFRESH=0 可回到旧行为。
-_REL_K_REFRESH_ON = os.environ.get("SFM_REL_K_REFRESH", "1").strip() not in ("", "0")
+# PnP 失败帧的只读求解器探针（不参与解算）；由 estimate_poses 的 pnp_probe 设置。
+_PNP_PROBE_ON = False
 # gauge 轴的跨调用历史，仅用于 [dbg-gauge] 日志；estimate_poses 每遍入口清空。
 _GAUGE_DBG_LAST_AXIS: Optional[int] = None
 
 
 def _dbg_t0() -> bool:
-    """T0 诊断是否生效：开关打开且处于 --debug。"""
+    """只读诊断是否生效：SFM_DBG_T0 打开且处于 DEBUG 级别。"""
     return _DBG_T0 and logger.isEnabledFor(logging.DEBUG)
+
+
+# ---- E/F 内点比值只读统计 ----
+# 每次 estimate_poses 入口清空；只用于 [ef-ratio] 日志，不参与任何判定。
+_EF_STATS: Dict[str, List[float]] = {}
+
+
+def _record_ef(key: str, n_inl: int, n_pts: int) -> None:
+    if n_pts <= 0:
+        return
+    _EF_STATS.setdefault(key, []).append(float(n_inl) / float(n_pts))
+
+
+def _log_ef_ratios() -> None:
+    if not _EF_STATS:
+        return
+    parts = []
+    for key in sorted(_EF_STATS):
+        vals = np.asarray(_EF_STATS[key], dtype=np.float64)
+        if vals.size == 0:
+            continue
+        parts.append(
+            "%s n=%d p10=%.3f p50=%.3f p90=%.3f min=%.3f >=0.95=%d%%"
+            % (key, vals.size, float(np.percentile(vals, 10)),
+               float(np.median(vals)), float(np.percentile(vals, 90)),
+               float(vals.min()),
+               int(round(100.0 * float((vals >= 0.95).mean())))))
+    if parts:
+        logger.info("[ef-ratio] %s", " | ".join(parts))
 
 
 def _obs_sig(obs_list) -> int:
@@ -369,7 +407,7 @@ _RUNTIME_K1 = 0.0
 
 
 def _dist_coeffs_now(dtype=np.float32):
-    """当前相机模型的畸变系数；k1=0 时返回全零（与旧行为逐位一致）。"""
+    """当前相机模型的畸变系数；k1=0 时返回全零。"""
     if _RUNTIME_K1 == 0.0:
         return np.zeros(4, dtype=dtype)
     return np.asarray([_RUNTIME_K1, 0.0, 0.0, 0.0], dtype=dtype)
@@ -446,7 +484,7 @@ class Observation:
     u: float
     v: float
     color: Optional[np.ndarray] = None
-    # T0 诊断元数据：0=建点时的观测，1=补观测（_try_add）加入。compare=False 不参与相等性。
+    # 诊断元数据：0=建点时的观测，1=补观测（_try_add）加入。compare=False 不参与相等性。
     origin: int = field(default=0, compare=False)
 
 
@@ -458,7 +496,7 @@ class MapPoint:
     obs: List[Observation] = field(default_factory=list)
     obs_set: Set[Tuple[int, int]] = field(default_factory=set)
     desc_age: int = 0
-    # T0 诊断元数据：建点时的关键帧序号（-1=未知）。compare=False 不参与相等性。
+    # 诊断元数据：建点时的关键帧序号（-1=未知）。compare=False 不参与相等性。
     birth_kf: int = field(default=-1, compare=False)
 
     @property
@@ -1104,8 +1142,8 @@ class _ReprojCost(pyceres.CostFunction):
 
     def Evaluate(self, params, residuals, jacobians):
         # Cython 内核与下面的纯 Python 实现逐行同构（不开 fast-math），
-        # SFM_ACCEL=0 或 pyd 缺失时自动走回退路径。
-        global _ACCEL_COST_OK
+        # 关闭加速或 pyd 缺失时自动走回退路径。
+        global _ACCEL_COST_OK, _ACCEL_COST_BROKEN
         if _ACCEL_COST_OK:
             try:
                 q_a, t_a, f_a, cx_a, cy_a, k1_a, X_a = params
@@ -1127,6 +1165,7 @@ class _ReprojCost(pyceres.CostFunction):
                 return True
             except Exception as _e:  # noqa: BLE001 - 回退纯 Python
                 _ACCEL_COST_OK = False
+                _ACCEL_COST_BROKEN = True
                 logger.warning("[accel] BA 残差内核回退纯 Python: %s", _e)
         # 纯标量实现：Ceres 每步回调进 Python，小 numpy 数组开销显著；
         # 结果与原矩阵写法逐位一致。
@@ -1577,7 +1616,7 @@ def _triangulate_multiview_batch(pts_obs_map, frames, K, min_angle, max_reproj, 
         z = pc[:, 2]
         iz = 1.0 / np.where(np.abs(z) > 1e-9, z, 1e-9)
         if k1 == 0.0:
-            # 针孔快路径：运算顺序与引入 k1 之前逐位一致
+            # 针孔快路径（k1 = 0）
             du = fx * pc[:, 0] * iz + cx - uv[:, 0]
             dv = fy * pc[:, 1] * iz + cy - uv[:, 1]
         else:
@@ -1605,7 +1644,7 @@ def _triangulate_multiview_batch(pts_obs_map, frames, K, min_angle, max_reproj, 
                 w = w * active
             Jp = np.zeros((n_obs, 2, 3), dtype=np.float64)
             if k1 == 0.0:
-                # 针孔快路径：与引入 k1 之前逐位一致
+                # 针孔快路径（k1 = 0）
                 Jp[:, 0, 0] = fx * iz
                 Jp[:, 0, 2] = -fx * pc[:, 0] * iz * iz
                 Jp[:, 1, 1] = fy * iz
@@ -2013,7 +2052,7 @@ def bundle_adjustment(keyframe_ids, map_points, frames, focal, fy, cx, cy,
         options = pyceres.SolverOptions()
         options.linear_solver_type = pyceres.LinearSolverType.DENSE_SCHUR
         options.max_num_iterations = max_iter
-        options.num_threads = SOLVER_NUM_THREADS
+        options.num_threads = _BA_THREADS
         options.function_tolerance = 1e-6
         options.gradient_tolerance = 1e-6
         options.parameter_tolerance = 1e-6
@@ -2205,7 +2244,7 @@ def pose_graph_optimize(keyframes, poses, edges, iters=None,
     options = pyceres.SolverOptions()
     options.linear_solver_type = pyceres.LinearSolverType.SPARSE_NORMAL_CHOLESKY
     options.max_num_iterations = iters
-    options.num_threads = SOLVER_NUM_THREADS
+    options.num_threads = _BA_THREADS
     options.function_tolerance = 1e-6
     options.gradient_tolerance = 1e-6
     options.parameter_tolerance = 1e-6
@@ -2749,7 +2788,7 @@ def _merge_pairs_py(map_points, buckets, offsets, pos_thresh, desc_thresh,
 
 def _count_near_dup_pairs(map_points, buckets, offsets, pos_thresh, desc_thresh,
                           norm_type, cap=200000):
-    """T0 诊断：空间上近（<= pos_thresh）但描述子距离 > desc_thresh 的点对数。
+    """诊断统计：空间上近（<= pos_thresh）但描述子距离 > desc_thresh 的点对数。
 
     回答「上游短时间生成大量近重复点」的量级；单次扫描上限 cap 对，
     截断时返回负数绝对值以外的计数仍可用（截断标记由调用方另记）。
@@ -3312,7 +3351,7 @@ def _select_init_pair(frames, K, ransac_thresh, map_points, frames_dict,
         if seg:
             selected.append(seg[0])
     pairs = list(dict.fromkeys((i, j) for i, j, _ in selected))
-    # ---- 多起点内部开关：默认全 0 时不置换 ----
+    # ---- 多起点参数：默认全 0 时不置换 ----
     # init_band>0 时只重排与最高分相差 <= band 个匹配的候选；
     # seed=0 不做置换，init_skip 跳过前若干个候选（用于强制换盆地）。
     score_map = {(int(i), int(j)): int(c) for i, j, c in scored}
@@ -3384,7 +3423,10 @@ def _select_init_pair(frames, K, ransac_thresh, map_points, frames_dict,
                 continue
             pts_a = np.array([a.kps[m.queryIdx].pt for m in matches], dtype=np.float32)
             pts_b = np.array([b.kps[m.trainIdx].pt for m in matches], dtype=np.float32)
-            mask_fh, _, _ = _verify_matches_fh(pts_a, pts_b, ransac_thresh, min_inl)
+            mask_fh, fh_type, _ = _verify_matches_fh(pts_a, pts_b, ransac_thresh, min_inl)
+            if mask_fh is not None:
+                _record_ef("FH:init:" + str(fh_type or "-"),
+                           int(mask_fh.sum()), len(pts_a))
             if mask_fh is None:
                 if dbg:
                     logger.debug("[dbg-init] pass=%d try=%d pair=(%d,%d) matches=%d F/H 无解",
@@ -3398,6 +3440,8 @@ def _select_init_pair(frames, K, ransac_thresh, map_points, frames_dict,
                                  int(mask_fh.sum()) / max(n_matches, 1), min_inl_ratio)
                 continue
             E, mask_e = _find_essential(pts_a, pts_b, K, ransac_thresh)
+            if mask_e is not None:
+                _record_ef("E:init", int(np.asarray(mask_e).sum()), len(pts_a))
             pose_b_local = pose_inl_local = None
             med_parallax_local = 0.0
             _why = "unknown"
@@ -4000,7 +4044,10 @@ def _detect_and_verify_loops(curr_idx, keyframes, frames, loop_detector, map_poi
         stage["match"] += 1
         pts_a = np.array([kf_frame.kps[m.queryIdx].pt for m in matches], dtype=np.float32)
         pts_b = np.array([frame.kps[m.trainIdx].pt for m in matches], dtype=np.float32)
-        vmask, _, _ = _verify_matches_fh(pts_a, pts_b, reproj_thresh * 1.5, 10)
+        vmask, vtype, _ = _verify_matches_fh(pts_a, pts_b, reproj_thresh * 1.5, 10)
+        if vmask is not None:
+            _record_ef("FH:loop:" + str(vtype or "-"),
+                       int(vmask.sum()), len(pts_a))
         if vmask is None or int(vmask.sum()) < 10:
             if dbg:
                 logger.debug("[dbg-loop] frame=%d cand=%d score=%.3f 跳过：F/H 内点=%s",
@@ -4114,7 +4161,7 @@ def _detect_and_verify_loops(curr_idx, keyframes, frames, loop_detector, map_poi
 
 # ---- 11. PnP 与重定位 ----
 def _guided_match_3d2d(frame, kf_indices, map_points, frames, K,
-                       proj_radius_px, max_desc_dist=None):
+                       proj_radius_px, max_desc_dist=None, out_src=None):
     if frame.pose is None or frame.desc is None:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 2), dtype=np.float32), []
     if len(frame.kps) == 0:
@@ -4190,6 +4237,8 @@ def _guided_match_3d2d(frame, kf_indices, map_points, frames, K,
             out3d.append(Xw)
             out2d.append(frame.kps[best_kp].pt)
             out_idx.append((pt_idx, best_kp))
+            if out_src is not None:
+                out_src.append(int(kf))
     if not out3d:
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 2), dtype=np.float32), []
     return np.asarray(out3d, dtype=np.float32), np.asarray(out2d, dtype=np.float32), out_idx
@@ -4235,6 +4284,72 @@ def _add_pnp_observations(frame, idx_pairs, inlier_ids, map_points, frames=None)
     return added
 
 
+def _pnp_probe_log(frame_idx, pts3d, pts2d, K32, thresh, iters,
+                   base_ok, base_inl, frames):
+    """对 PnP 失败帧只读重试不同求解器/迭代/阈值；只写日志，不改结果。"""
+    dist = _dist_coeffs_now()
+    n = len(pts3d)
+    base_n = 0 if base_inl is None else int(np.asarray(base_inl).size)
+    parts = ["base=%s/%d" % ("ok" if base_ok else "no", base_n)]
+    variants = (
+        ("epnp", cv2.SOLVEPNP_EPNP, 1000, 1.0),
+        ("sqpnp", cv2.SOLVEPNP_SQPNP, 1000, 1.0),
+        ("ap3p", cv2.SOLVEPNP_AP3P, 1000, 1.0),
+        ("iter1k", cv2.SOLVEPNP_ITERATIVE, 1000, 1.0),
+        ("iter5k", cv2.SOLVEPNP_ITERATIVE, 5000, 1.0),
+        ("epnp_t2", cv2.SOLVEPNP_EPNP, 1000, 2.0),
+        ("iter_t2", cv2.SOLVEPNP_ITERATIVE, 1000, 2.0),
+    )
+    for name, flag, it, scale in variants:
+        try:
+            ok, rvec, tvec, inl = cv2.solvePnPRansac(
+                pts3d, pts2d, K32, dist,
+                iterationsCount=int(it),
+                reprojectionError=float(thresh) * float(scale),
+                confidence=0.99, flags=int(flag))
+        except cv2.error:
+            parts.append("%s=ERR" % name)
+            continue
+        cnt = 0 if inl is None else int(np.asarray(inl).size)
+        med = -1.0
+        if ok and cnt:
+            try:
+                uv, _ = cv2.projectPoints(pts3d, rvec, tvec, K32, dist)
+                err = np.linalg.norm(
+                    uv.reshape(-1, 2) - np.asarray(pts2d).reshape(-1, 2), axis=1)
+                idx = np.asarray(inl).ravel().astype(np.int64)
+                med = float(np.median(err[idx]))
+            except Exception:
+                med = -1.0
+        parts.append("%s=%s/%d/med%.2f" % (
+            name, "ok" if ok else "no", cnt, med))
+    # 最近已注册帧的位姿作为初值（只读）
+    guess = None
+    try:
+        near = sorted((k for k in frames
+                       if k != frame_idx and frames[k].pose is not None),
+                      key=lambda k: (abs(k - frame_idx), k))
+        if near:
+            P = frames[near[0]].pose
+            rv, _ = cv2.Rodrigues(P.R)
+            guess = (rv.reshape(3, 1), P.t.reshape(3, 1))
+    except Exception:
+        guess = None
+    if guess is not None:
+        try:
+            ok, rvec, tvec, inl = cv2.solvePnPRansac(
+                pts3d, pts2d, K32, dist,
+                rvec=guess[0].copy(), tvec=guess[1].copy(),
+                useExtrinsicGuess=True,
+                iterationsCount=1000, reprojectionError=float(thresh),
+                confidence=0.99, flags=int(cv2.SOLVEPNP_ITERATIVE))
+            cnt = 0 if inl is None else int(np.asarray(inl).size)
+            parts.append("guess=%s/%d" % ("ok" if ok else "no", cnt))
+        except cv2.error:
+            parts.append("guess=ERR")
+    logger.info("[pnp-probe %d] cand=%d %s", frame_idx, n, " | ".join(parts))
+
+
 def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
                     focal, fy, cx, cy, reproj_thresh, loop_detector=None,
                     diag=None):
@@ -4263,14 +4378,16 @@ def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
         p3 = np.empty((0, 3), dtype=np.float32)
         p2 = np.empty((0, 2), dtype=np.float32)
         ids = []
+        src = []
         if frame.pose is not None:
             p3, p2, ids = _guided_match_3d2d(
                 frame, neigh, map_points, frames, K,
                 proj_radius_px=cfg.guided_radius_px,
                 max_desc_dist=_update_dist_for(frame.desc),
+                out_src=src,
             )
         if len(p3) < max(8, cfg.pnp_min_inliers):
-            c3, c2, cid = [], [], []
+            c3, c2, cid, csrc = [], [], [], []
             for kf in neigh:
                 if kf not in frames:
                     continue
@@ -4289,13 +4406,15 @@ def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
                         c3.append(map_points[pt_idx].xyz)
                         c2.append(frame.kps[m.trainIdx].pt)
                         cid.append((pt_idx, int(m.trainIdx)))
+                        csrc.append(int(kf))
             if len(c3) >= 8 and len(c3) > len(p3):
                 p3 = np.asarray(c3, dtype=np.float32)
                 p2 = np.asarray(c2, dtype=np.float32)
                 ids = cid
-        return p3, p2, ids
+                src = csrc
+        return p3, p2, ids, src
 
-    pts3d_g, pts2d_g, idx_g = _collect(neighbors)
+    pts3d_g, pts2d_g, idx_g, src_g = _collect(neighbors)
     # 无序图片集 / 环形采集下共视邻居覆盖不足，回退到所有已注册帧再试一次，
     # 可利用“非关键帧但强重叠”的图片。
     if len(pts3d_g) < max(12, cfg.pnp_min_inliers):
@@ -4305,9 +4424,9 @@ def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
         if len(posed) > 60:
             posed = posed[-60:]
         if set(posed) - set(neighbors):
-            p3, p2, ids = _collect(posed)
+            p3, p2, ids, src = _collect(posed)
             if len(p3) > len(pts3d_g):
-                pts3d_g, pts2d_g, idx_g = p3, p2, ids
+                pts3d_g, pts2d_g, idx_g, src_g = p3, p2, ids, src
                 neighbors = posed
     logger.debug("[pnp %d] neighbors=%s guided=%d cand=%d",
                 frame.idx, neighbors, len(idx_g), len(pts3d_g))
@@ -4331,6 +4450,10 @@ def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
         if diag is not None:
             diag["reason"] = "求解异常"
         return None, None, 0.0
+    if (_PNP_PROBE_ON
+            and (not ok or inl is None or len(inl) < cfg.pnp_min_inliers)):
+        _pnp_probe_log(frame.idx, pts3d_g, pts2d_g, K32, reproj_thresh,
+                       cfg.pnp_ransac_iters, ok, inl, frames)
     if not ok or inl is None:
         logger.debug("[pnp %d] ransac ok=%s inl=None npts=%d", frame.idx, ok, len(pts3d_g))
         if diag is not None:
@@ -4344,10 +4467,17 @@ def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
                          "reason": "内点不足"})
         return None, None, 0.0
     n_inliers = int(len(inl))
-    if diag is not None:
-        diag.update({"stage": "ok", "inliers": n_inliers, "reason": ""})
     quality = float(n_inliers) / max(1, len(pts3d_g))
     inlier_ids = inl.ravel().astype(np.int64) if inl.ndim > 1 else inl.astype(np.int64)
+    # 提供内点对应点的源帧数（只读诊断，不参与位姿解算）
+    if src_g and len(src_g) == len(pts3d_g):
+        support_kf = len({int(src_g[int(j)]) for j in inlier_ids.tolist()
+                          if 0 <= int(j) < len(src_g)})
+    else:
+        support_kf = 0
+    if diag is not None:
+        diag.update({"stage": "ok", "inliers": n_inliers, "reason": "",
+                     "support_kf": support_kf})
     if n_inliers >= 8:
         try:
             ok2, rvec2, tvec2 = cv2.solvePnP(
@@ -4377,7 +4507,8 @@ def _try_pnp_guided(frame, keyframes, map_points, frames, covis_graph,
     _add_pnp_observations(frame, idx_g, inlier_ids, map_points, frames)
     frame.pose = prev_pose
     if diag is not None:
-        diag.update({"stage": "ok", "inliers": n_inliers, "reason": ""})
+        diag.update({"stage": "ok", "inliers": n_inliers, "reason": "",
+                     "support_kf": support_kf})
     return pose, None, quality
 
 
@@ -4902,8 +5033,11 @@ def _triangulate_next_best_view(curr_idx, keyframes, frames, map_points,
         # 只用 F/H 几何验证过的匹配建点：ratio test 的误匹配会直接变成错点。
         pts_a_all = np.array([a.kps[m.queryIdx].pt for m in matches], dtype=np.float32)
         pts_b_all = np.array([b.kps[m.trainIdx].pt for m in matches], dtype=np.float32)
-        vmask, _, _ = _verify_matches_fh(pts_a_all, pts_b_all,
-                                         _cfg().ransac_thresh * 1.5, 10)
+        vmask, vtype, _ = _verify_matches_fh(pts_a_all, pts_b_all,
+                                             _cfg().ransac_thresh * 1.5, 10)
+        if vmask is not None:
+            _record_ef("FH:tri:" + str(vtype or "-"),
+                       int(vmask.sum()), len(pts_a_all))
         if vmask is None or int(vmask.sum()) < 8:
             continue
         a_fm_now = frames[kf].feat_map
@@ -5111,7 +5245,10 @@ def _global_match_expand(curr_idx, keyframes, frames, loop_detector, map_points,
         pts_a = np.array([kf_frame.kps[int(bound[m.queryIdx])].pt for m in matches],
                          dtype=np.float32)
         pts_b = np.array([frame.kps[m.trainIdx].pt for m in matches], dtype=np.float32)
-        vmask, _, _ = _verify_matches_fh(pts_a, pts_b, _cfg().ransac_thresh * 1.5, 10)
+        vmask, vtype, _ = _verify_matches_fh(pts_a, pts_b, _cfg().ransac_thresh * 1.5, 10)
+        if vmask is not None:
+            _record_ef("FH:gm:" + str(vtype or "-"),
+                       int(vmask.sum()), len(pts_a))
         if vmask is None or int(vmask.sum()) < 8:
             continue
         pts_obs_map = {}
@@ -5385,6 +5522,8 @@ def _rel_rotation_2view(fa, fb, norm_type, match_dist, K, ransac_thresh):
     p1 = np.array([fa.kps[x.queryIdx].pt for x in m], dtype=np.float32)
     p2 = np.array([fb.kps[x.trainIdx].pt for x in m], dtype=np.float32)
     E, mask = _find_essential(p1, p2, K, ransac_thresh)
+    if mask is not None:
+        _record_ef("E:posecheck", int(np.asarray(mask).sum()), len(p1))
     if E is None or mask is None or int(mask.sum()) < 20:
         return None
     _, R_rel, _, mask_pose = _recover_pose(E, p1, p2, K)
@@ -6015,19 +6154,33 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                    self_calib_iter: Optional[bool] = None,
                    rot_edge_weight: Optional[float] = None,
                    pose_outlier_deg: Optional[float] = None,
+                   ba_threads: int = 1,
+                   feat_workers: Optional[int] = None,
+                   use_accel: bool = True,
+                   pnp_probe: bool = False,
                    _pass: int = 1) -> SfMResult:
-    global _RUNTIME_CFG, _RUNTIME_K1
+    global _RUNTIME_CFG, _RUNTIME_K1, _BA_THREADS, _PNP_PROBE_ON
     # 每次进入都从针孔开始：第二遍特征已去畸变，第一遍的 k1 不能带过来。
     _RUNTIME_K1 = 0.0
+    _BA_THREADS = max(1, int(ba_threads))
+    _PNP_PROBE_ON = bool(pnp_probe)
+    _configure_accel(bool(use_accel))
     if not frame_paths:
         raise ValueError("frame_paths 不能为空")
     if len(frame_paths) < 2:
         raise ValueError("至少需要 2 帧")
     # 预编译模块分平台（当前 CPython 3.11 / win-amd64）。版本对不上会静默回退
     # 纯 Python：结果一致但慢约 1/3（BA 残差内核单项约 11%），因此这里打一行日志明确说明。
-    logger.info("[加速] Cython 内核: %s",
-                "已启用 (sfm_accel)" if sfm_accel is not None
-                else "未启用，使用纯 Python 实现（结果一致，稍慢）")
+    if use_accel:
+        logger.info("[加速] Cython 内核: %s",
+                    "已启用 (sfm_accel)" if sfm_accel is not None
+                    else "未启用，使用纯 Python 实现（结果一致，稍慢）")
+    else:
+        logger.info("[加速] Cython 内核: 已关闭（配置关闭，使用纯 Python，结果一致）")
+    if _BA_THREADS != 1:
+        logger.info("[ba] Ceres 线程数: %d", _BA_THREADS)
+    if _PNP_PROBE_ON:
+        logger.info("[pnp-probe] 开启：PnP 失败帧只读诊断探针（不改变任何产物）")
     if enable_global_matching and not enable_loop:
         logger.warning("[global] 全局匹配已开启但回环已关闭："
                        "BoW 不会训练，全局匹配不会生效")
@@ -6045,16 +6198,14 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     # pyceres 2.6 在共享内参块被设为常量时偶发内部崩溃，因此默认让 fx 自由优化；
     # fix_focal 接口保留，待绑定层稳定后再启用。
     fix_focal = False
-    # 显式参数优先于模块级默认值（后者来自环境变量）
+    # 显式参数优先于模块级默认值
     if self_calib_iter is None:
         self_calib_iter = SELF_CALIB_ITER
     if rot_edge_weight is None:
         rot_edge_weight = ROT_EDGE_WEIGHT
     if pose_outlier_deg is None:
         pose_outlier_deg = POSE_OUTLIER_DEG
-    # SFM_ORDER=seq 可退回原来的「按索引顺序处理」，用于顺序对比
-    _dyn_order = os.environ.get("SFM_ORDER", "dyn") != "seq"
-    # 多起点评测（内部）：只重排初始对候选，默认全 0 时与旧行为逐位一致。
+    # 多起点：只重排初始对候选，默认全 0 时保持默认行为。
     # 在函数内读取，自标定第二 / 三遍的递归调用会自动继承。
     _init_seed = int(os.environ.get("SFM_INIT_SEED", "0") or 0)
     _init_band = int(os.environ.get("SFM_INIT_BAND", "0") or 0)
@@ -6063,7 +6214,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     if _init_seed or _init_band or _init_skip:
         logger.info("[init] 多起点: seed=%d band=%d skip=%d（pass=%d）",
                     _init_seed, _init_band, _init_skip, _pass)
-    # 多起点（内部）：选帧顺序的近分并列随机化。默认 seed=0 时完全关闭。
+    # 多起点：选帧顺序的近分并列随机化；seed=0 时关闭。
     _order_seed = int(os.environ.get("SFM_ORDER_SEED", "0") or 0)
     _order_band = int(os.environ.get("SFM_ORDER_BAND", "2") or 2)
     _order_dump = os.environ.get("SFM_DUMP_ORDER", "").strip() or None
@@ -6072,8 +6223,8 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     if _order_seed:
         logger.info("[order] 多起点: seed=%d band=%d（pass=%d）",
                     _order_seed, _order_band, _pass)
-    # 顺序复放（内部）：按给定索引序列出队，用于固定不同轨迹的选帧顺序。
-    # 文件按当前 pass 取键；缺键直接报错，避免静默退回动态选帧后对照实验失效。
+    # 顺序复放：按给定索引序列出队，用于复现固定轨迹的选帧顺序。
+    # 文件按当前 pass 取键；缺键直接报错，避免静默退回动态选帧。
     _order_seq_path = os.environ.get("SFM_ORDER_SEQ", "").strip()
     _order_seq = None
     if _order_seq_path:
@@ -6111,8 +6262,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     # 清理：合并验证固定开启；负深度在 BA 残差与 BA 后过滤中处理。
     _merge_validate_on = True
     logger.info("[clean] 合并验证：固定开启（负深度在 BA 残差 / BA 后过滤中处理）")
-    if _REL_K_REFRESH_ON:
-        logger.info("[rel-k-refresh] 开启：自标定第一遍 f 稳定后一次性重建 K_init")
+    logger.info("[rel-k-refresh] 固定开启：自标定第一遍 f 稳定后一次性重建 K_init")
     # 全局 BA 固定用 7-DOF Sim3 gauge
     logger.info("[gauge] 全局 BA 用 7-DOF Sim3 gauge：一机全固定，"
                 "另一机只固定基线主轴的一维平移")
@@ -6126,16 +6276,15 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     logger.info("[tri] 三角化角判据: max（存在一对 >= 阈值即可）")
 
     logger.info("=== 提取特征（joblib 多进程）===")
-    _force_workers = os.environ.get("SFM_FEAT_WORKERS", "").strip()
-    if _force_workers:
-        feat_workers = max(1, int(_force_workers))
-        logger.info("[feat] SFM_FEAT_WORKERS=%s 覆盖自动并行度", _force_workers)
+    if feat_workers:
+        feat_workers_n = max(1, int(feat_workers))
+        logger.info("[feat] 并行度=%d（配置指定）", feat_workers_n)
     else:
-        feat_workers = _auto_feature_workers(h0, w0, feature_type)
-    logger.info("[feat] %dx%d %s -> %d workers", w0, h0, feature_type, feat_workers)
+        feat_workers_n = _auto_feature_workers(h0, w0, feature_type)
+    logger.info("[feat] %dx%d %s -> %d workers", w0, h0, feature_type, feat_workers_n)
     frames_list, img_shape, feature_type = extract_features(
         frame_paths, feature_type, dist_coeffs, camera_matrix,
-        max_workers=feat_workers)
+        max_workers=feat_workers_n)
     frames = {f.idx: f for f in frames_list}
     if logger.isEnabledFor(logging.DEBUG):
         _nkp = np.array([len(f.kps) for f in frames_list], dtype=np.int64)
@@ -6187,6 +6336,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                     dist_coeffs is not None, _assumed_k1, len(frame_paths))
 
     logger.info("=== 初始化 ===")
+    _EF_STATS.clear()
     _dbg_s = (_dbg_mark(frames, map_points, keyframes)
               if logger.isEnabledFor(logging.DEBUG) else None)
     init = _select_init_pair(frames_list, K_init, ransac_thresh, map_points, frames,
@@ -6277,10 +6427,10 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     # 初始对注册完就以当前帧数 / 点数为基准；从 0 起步会让增长触发永远命中不了。
     last_global_ba_n_kf = len(keyframes)
     last_global_ba_n_pts = len(map_points)
-    # K_init 是初始化时的焦距快照；自标定第一遍里 f 会从 1920 一路收敛到
-    # ≈1333，rel 分支却始终用 1920（实测 dK 中位约 +44%）。开关打开时，等 f 连续
-    # 10 个处理帧相对变化 <0.5% 后重建一次 K_init，之后不再刷新。
-    _rel_k_done = not (_REL_K_REFRESH_ON and _pass == 1 and self_calibrate)
+    # K_init 是初始化时的焦距快照；自标定第一遍里 f 会显著收敛，rel 分支却始终
+    # 用初始快照（大图实测 dK 可达 +44%）。固定流程：等 f 连续 10 个处理帧相对
+    # 变化 <0.5% 后重建一次 K_init，之后不再刷新。
+    _rel_k_done = not (_pass == 1 and self_calibrate)
     _rel_k_fx_prev = float(focal0)
     _rel_k_stable = 0
 
@@ -6291,7 +6441,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     _last_sel = {}
     _order_cache = {}
     if _order_seq is not None:
-        # 复放优先于动态 / 顺序两种模式：完全按给定序列出队。
+        # 复放优先于动态选帧：完全按给定序列出队。
         _order_pending = set(range(len(frame_paths))) - {idx_a, idx_b}
         _replay_pos = 0
 
@@ -6309,7 +6459,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                 _replay_order.append(j)
                 return j
             return None
-    elif _dyn_order:
+    else:
         _order_cache = {}
         _order_pending = set(range(len(frame_paths))) - {idx_a, idx_b}
         _sel_info = {}
@@ -6344,17 +6494,6 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                 _ord = _order_stats.setdefault("order", [])
                 if int(j) not in _ord:
                     _ord.append(int(j))
-            return j
-    else:
-        _seq = [k for k in range(len(frame_paths)) if k not in (idx_a, idx_b)]
-        _seq_pos = 0
-
-        def _next_frame():
-            nonlocal _seq_pos
-            if _seq_pos >= len(_seq):
-                return None
-            j = _seq[_seq_pos]
-            _seq_pos += 1
             return j
 
     _dbg_frame_s = None
@@ -6411,7 +6550,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
         reloc_d = {}
         if prev_idx is not None:
             prev = frames[prev_idx]
-            # 诊断：rel 分支实际使用的 K 与当前焦距（历史问题：K_init 是快照）
+            # 诊断：rel 分支实际使用的 K 与当前焦距（K_init 为初始化快照）
             logger.info("[rel-k %d] fxK=%.1f fx=%.1f fy=%.1f K1=%+.5f stale=%d dK=%+.1f%%",
                         i, float(K_init[0, 0]), float(focal0), float(fy0),
                         float(_RUNTIME_K1),
@@ -6427,6 +6566,8 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                 pts_prev = np.array([prev.kps[m.queryIdx].pt for m in matches], dtype=np.float32)
                 pts_curr = np.array([frame.kps[m.trainIdx].pt for m in matches], dtype=np.float32)
                 E, mask = _find_essential(pts_prev, pts_curr, K_init, ransac_thresh)
+                if mask is not None:
+                    _record_ef("E:reg", int(np.asarray(mask).sum()), len(pts_prev))
                 dynamic_min_e = min(cfg.init_min_inliers, max(15, int(0.20 * len(matches))))
                 if E is not None and mask is not None:
                     rel_d["e"] = int(mask.sum())
@@ -6528,15 +6669,15 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
             _final_why = (pnp_d.get("reason") or rel_d.get("why")
                           or reloc_d.get("reason") or "未知")
             reg_fail_reasons[_final_why] = reg_fail_reasons.get(_final_why, 0) + 1
-            if _DBG_T0:
-                for _stage, _d, _ok in (("rel", rel_d, rel_ok),
-                                        ("pnp", pnp_d, pnp_ok),
-                                        ("reloc", reloc_d, reloc_ok)):
-                    if _ok:
-                        continue
-                    _k = _stage + ":" + (_d.get("reason") or _d.get("why")
-                                         or "未执行")
-                    reg_stage_fail[_k] = reg_stage_fail.get(_k, 0) + 1
+            # 三阶段失败计数默认开启：纯计数，不改变任何行为。
+            for _stage, _d, _ok in (("rel", rel_d, rel_ok),
+                                    ("pnp", pnp_d, pnp_ok),
+                                    ("reloc", reloc_d, reloc_ok)):
+                if _ok:
+                    continue
+                _k = _stage + ":" + (_d.get("reason") or _d.get("why")
+                                     or "未执行")
+                reg_stage_fail[_k] = reg_stage_fail.get(_k, 0) + 1
         if _DBG_T0:
             logger.debug("[reg-why %d] rel=%s pnp=%s reloc=%s final=%s",
                          i, "OK" if rel_ok else (rel_d.get("why") or "-"),
@@ -6815,9 +6956,10 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                 reg_total, reg_ok_count, reg_rel_ok, reg_pnp_ok, reg_reloc_ok,
                 reg_rel_only,
                 reg_fail_reasons if reg_fail_reasons else "无")
+    # 三阶段失败计数默认 INFO：纯日志，不改变任何行为。
+    logger.info("[reg-stage] 各阶段失败计数 %s",
+                reg_stage_fail if reg_stage_fail else "无")
     if _DBG_T0:
-        logger.info("[reg-stage] 各阶段失败计数 %s",
-                    reg_stage_fail if reg_stage_fail else "无")
         _bm = sorted(_reloc_stats["best_match"])
         if _bm:
             _p50 = _bm[len(_bm) // 2]
@@ -6933,10 +7075,11 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
             added += 1
             added_ids.append(i)
             _weak_pose_frames.add(i)
+            _support_kf = int(_pnp_d.get("support_kf", 0))
             _promote = quality >= 0.15 and len(map_points) >= 20
-            logger.info("[reloc-ok %d] frame %d inl=%d quality=%.3f -> %s",
+            logger.info("[reloc-ok %d] frame %d inl=%d quality=%.3f support=%d -> %s",
                         _round + 1, i, int(_pnp_d.get("inliers", 0)), float(quality),
-                        "KEYFRAME" if _promote else "RELOCATED")
+                        _support_kf, "KEYFRAME" if _promote else "RELOCATED")
             if _promote:
                 frame.status = FrameStatus.KEYFRAME
                 frame.is_keyframe = True
@@ -7214,6 +7357,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                             len(_final_ba_frames))
             _RUNTIME_CFG = None
             K_est = _build_K(focal0, fy0, cx, cy)
+            _log_ef_ratios()
             return estimate_poses(
                 frame_paths, feature_type,
                 focal_guess=None, aspect_ratio=aspect_ratio,
@@ -7223,6 +7367,8 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
                 enable_global_matching=enable_global_matching,
                 self_calibrate=False, self_calib_iter=self_calib_iter,
                 rot_edge_weight=rot_edge_weight, pose_outlier_deg=pose_outlier_deg,
+                ba_threads=_BA_THREADS, feat_workers=feat_workers,
+                use_accel=use_accel, pnp_probe=_PNP_PROBE_ON,
                 _pass=2)
 
     # ---- 位姿离群检测：只标记、不删帧 ----
@@ -7265,7 +7411,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
             logger.info("[verify-x] pose-skip=%d kine-checked=%d unverified=%s",
                         len(_skipped_pose or []), len(_kine_checked or []),
                         _unverified[:20])
-    # ---- 异常块：共视聚类摘除（内部开关）----
+    # ---- 异常块：共视聚类摘除（固定开启）----
     # 与位姿校验互补：位姿校验管单帧 / 少帧，这里管彼此自洽但与主图断开的块；
     # 同样只改输出，不动地图。
     if _anomaly_on and len(frame_paths) >= 10 and len(map_points) > 50:
@@ -7348,6 +7494,7 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
     )
     logger.info("=== 结束: 耗时=%.1fs, 点数=%d, 关键帧=%d ===",
                 time.time() - t_start, len(xyz_out), len(keyframes))
+    _log_ef_ratios()
     if optimize_k1:
         _n_reg = sum(1 for p in all_poses if p is not None)
         logger.info("[self-calib] 第一遍 k1=%+.5f（fx=%.1f, 注册 %d/%d）",
@@ -7382,6 +7529,8 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
             enable_global_matching=enable_global_matching,
             self_calibrate=False, self_calib_iter=self_calib_iter,
             rot_edge_weight=rot_edge_weight, pose_outlier_deg=pose_outlier_deg,
+            ba_threads=_BA_THREADS, feat_workers=feat_workers,
+            use_accel=use_accel, pnp_probe=_PNP_PROBE_ON,
             _pass=2)
     # ---- 自标定第三遍：残差 k1 显著时，用合成后的 k1 重跑 ----
     if (self_calib_iter and _pass == 2 and abs(_k1_res) >= SELF_CALIB_RESIDUAL_MIN
@@ -7400,6 +7549,8 @@ def estimate_poses(frame_paths: List[str], feature_type: str, *,
             enable_global_matching=enable_global_matching,
             self_calibrate=False, self_calib_iter=self_calib_iter,
             rot_edge_weight=rot_edge_weight, pose_outlier_deg=pose_outlier_deg,
+            ba_threads=_BA_THREADS, feat_workers=feat_workers,
+            use_accel=use_accel, pnp_probe=_PNP_PROBE_ON,
             _pass=3)
 
     _RUNTIME_CFG = None

@@ -442,7 +442,7 @@ def _two_stage_extract(
             )
 
         try:
-            # 粗位姿只用于视差加权，禁掉回环/PGO
+            # 粗位姿只用于视差加权，关闭回环与 PGO
             coarse_result = estimate_poses(
             coarse_paths, feature_type,
             enable_loop=False,

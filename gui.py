@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import json
+from html import escape as _html_escape
 from pathlib import Path
 from io import BytesIO
 from typing import Optional, Dict, Any, List
@@ -44,10 +45,15 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QFileDialog, QProgressBar, QTextEdit,
     QScrollArea, QMessageBox, QStackedWidget, QFormLayout, QListWidget,
-    QFrame, QGraphicsDropShadowEffect, QCheckBox,
+    QFrame, QCheckBox, QProxyStyle, QStyle, QStyleFactory, QScrollBar,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QPoint, QPropertyAnimation, QTimer
-from PySide6.QtGui import QPixmap, QImage, QFont, QColor, QPainter
+from PySide6.QtCore import (
+    Qt, QThread, Signal, QPoint, QPropertyAnimation, QTimer, QRectF, QEvent,
+)
+from PySide6.QtGui import (
+    QPixmap, QImage, QFont, QColor, QPainter, QPen, QPainterPath, QTextCursor,
+    QTextBlockFormat, QTextCharFormat,
+)
 
 from frames import extract_frames, import_images, list_images, exif_focal_ratio
 try:
@@ -67,54 +73,324 @@ from exporter import (
     write_ply,
     write_cameras_txt,
     write_intrinsics_json,
+    report_extras,
 )
 import frame_meta
 
 
 # ---- 设计系统 ----
+# 色板：bg(#0a0c10) → bg_sidebar(#0e1116) → bg_panel(#131822) → bg_card(#161b23) 逐级提亮，
+#       输入与日志用最底层；accent(#4c8dff) 是唯一强调色，success / danger / warning 仅作语义状态色。
+# 按钮：在卡片底色上再提亮一档的 btn_bg + 明显描边，确保与面板/卡片可区分。
+# 间距刻度：4 / 8 / 12 / 16 / 20 / 24（布局 margins / spacing 与 QSS padding 按刻度取值）。
+# 圆角刻度：4（勾选指示器）/ 8（按钮、Tab 容器）/ 12（卡片、预览、日志）；
+#       输入框与 Tab 按钮 6px、浮层与预览 10px、进度条 2px 属控件内部细节。
+# 字体：Inter → Segoe UI Variable → Segoe UI → Microsoft YaHei UI → system-ui；
+#       页面标题 18px SemiBold / 卡片标题 13px SemiBold / 正文与输入 12px / 辅助 11px / 日志 11px 等宽。
 C = {
-    "bg":             "#0f1724",
-    "bg_sidebar":     "#141e2c",
-    "bg_panel":       "#192436",
-    "bg_card":        "#1c2a3e",
-    "bg_input":       "#0f1724",
-    "border":         "#253346",
-    "border_light":   "#1e2a38",
-    "border_focus":   "#3498db",
-    "text_primary":   "#e6edf3",
-    "text_secondary": "#8b949e",
-    "text_muted":     "#6e7681",
-    "accent":         "#3498db",
-    "accent_hover":   "#5dade2",
-    "success":        "#2ecc71",
-    "success_bg":     "#239b56",
-    "danger":         "#e74c3c",
-    "danger_bg":      "#c0392b",
-    "purple":         "#9b59b6",
-    "title":          "#ffffff",
+    "bg":                 "#0a0c10",
+    "bg_sidebar":         "#0e1116",
+    "bg_panel":           "#131822",
+    "bg_card":            "#161b23",
+    "bg_input":           "#0a0c10",
+    "bg_hover":           "#1c2431",
+    "bg_pressed":         "#0e131c",
+    "bg_sunken":          "#141a24",
+    "bg_log":             "#080a0e",
+    "bg_popup":           "#171d27",
+    "bg_item_hover":      "#1f2733",
+    "border":             "#222a36",
+    "border_light":       "#1a212b",
+    "border_hover":       "#2f3947",
+    "border_focus":       "#4c8dff",
+    "text_primary":       "#e7ecf3",
+    "text_secondary":     "#98a2b3",
+    "text_muted":         "#5d6675",
+    "text_log":           "#b8c2cf",
+    "text_disabled":      "#6f7d90",
+    "accent":             "#4c8dff",
+    "accent_hover":       "#6ba0ff",
+    "accent_pressed":     "#3a78e0",
+    "accent_focus":       "#a9c8ff",
+    "accent_text":        "#6ba0ff",
+    "success":            "#34d399",
+    "success_bg":         "#1c8a5f",
+    "success_hover":      "#25a374",
+    "success_pressed":    "#147250",
+    "danger":             "#f87171",
+    "danger_bg":          "#a12c2c",
+    "danger_hover":       "#bb3737",
+    "danger_pressed":     "#872323",
+    "danger_fg":          "#fff1f1",
+    "warning":            "#e5a84b",
+    "purple":             "#6b7fa8",
+    "point_cloud":        "#6b7fa8",
+    "title":              "#e7ecf3",
+    "btn_bg":             "#223044",
+    "btn_hover":          "#2d3e56",
+    "btn_pressed":        "#182333",
+    "btn_border":         "#3b4e68",
+    "btn_hover_border":   "#56769f",
+    "btn_pressed_border": "#2c3b50",
+    "btn_disabled_bg":    "#1a2230",
+    "btn_disabled_fg":    "#6f7d90",
+    "btn_disabled_border":"#2e3a4a",
+    "tab_active":         "#283548",
+    "tab_active_hover":   "#33445b",
+    "tab_active_border":  "#46618a",
+    "scrollbar_hover":    "#3a4453",
+    "checkbox_disabled":  "#2a3a55",
+    "on_accent":          "#ffffff",
 }
 
-RADIUS_CARD = 12
-RADIUS_INPUT = 8
+FONT_SANS = 'Inter, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif'
+FONT_MONO = '"JetBrains Mono", "Consolas", monospace'
+
+RADIUS_XS = 2
+RADIUS_SM = 4
+RADIUS_INPUT = 6
 RADIUS_BTN = 8
+RADIUS_LG = 10
+RADIUS_CARD = 12
+
+SPACING_1 = 4
+SPACING_2 = 8
+SPACING_3 = 12
+SPACING_4 = 16
+SPACING_5 = 20
+SPACING_6 = 24
+FORM_LABEL_WIDTH = 92
+
+# StyledLabel 的 font_size 语义保持旧调用习惯（9/10 辅助、11 正文、12 卡片标题、14 页内标题、18 页面标题）
+_LABEL_PX = {9: 11, 10: 11, 11: 12, 12: 13, 13: 13, 14: 15, 15: 15, 16: 16, 18: 18}
+
+
+def label_qss(color=None, font_size=11, bold=False) -> str:
+    px = _LABEL_PX.get(int(font_size), int(font_size))
+    weight = 600 if bold else 400
+    tracking = " letter-spacing: 0.2px;" if bold else ""
+    return (
+        f"color: {color or C['text_secondary']}; font-size: {px}px; "
+        f"font-weight: {weight};{tracking} font-family: {FONT_SANS};"
+    )
 
 
 def card_bg():
     return (
-        f"background-color: {C['bg_card']}; "
-        f"border: 1px solid {C['border']}; "
-        f"border-radius: {RADIUS_CARD}px;"
+        f"RoundedCard {{ background-color: {C['bg_card']}; "
+        f"border: 1px solid {C['border']}; border-radius: {RADIUS_CARD}px; }}"
     )
 
 
-def input_fg():
-    return (
-        f"background-color: {C['bg_input']}; "
-        f"color: {C['text_primary']}; "
-        f"border: 1px solid {C['border']}; "
-        f"border-radius: {RADIUS_INPUT}px; "
-        f"padding: 6px 12px; font-size: 12px;"
-    )
+def line_edit_qss(selector="QLineEdit") -> str:
+    return f"""
+        {selector} {{
+            background-color: {C['bg_input']}; color: {C['text_primary']};
+            border: 1px solid {C['border']}; border-radius: {RADIUS_INPUT}px;
+            padding: 8px 12px; font-size: 12px; font-weight: 400;
+            font-family: {FONT_SANS};
+            selection-background-color: {C['accent']}; selection-color: {C['on_accent']};
+        }}
+        {selector}:hover {{ border-color: {C['border_hover']}; }}
+        {selector}:focus {{ border: 2px solid {C['border_focus']}; padding: 7px 11px; }}
+        {selector}:disabled {{
+            color: {C['btn_disabled_fg']}; background-color: {C['btn_disabled_bg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+def _spin_button_qss() -> str:
+    return f"""
+        QPushButton {{
+            background-color: {C['btn_bg']}; color: {C['text_primary']};
+            border: 1px solid {C['btn_border']}; border-radius: {RADIUS_SM}px;
+            font-size: 12px; font-weight: 500; padding: 0;
+            font-family: {FONT_SANS};
+        }}
+        QPushButton:focus {{ border: 1px solid {C['border_focus']}; color: {C['accent_text']}; }}
+        QPushButton:hover {{
+            background-color: {C['btn_hover']}; border-color: {C['btn_hover_border']};
+            color: {C['accent_text']};
+        }}
+        QPushButton:pressed {{
+            background-color: {C['btn_pressed']}; border-color: {C['btn_pressed_border']};
+            color: {C['accent_text']};
+        }}
+        QPushButton:disabled {{
+            color: {C['btn_disabled_fg']}; background-color: {C['btn_disabled_bg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+def _spin_edit_qss() -> str:
+    return f"""
+        QLineEdit {{
+            background-color: {C['bg_input']}; color: {C['text_primary']};
+            border: 1px solid {C['border']}; border-radius: {RADIUS_INPUT}px;
+            padding: 2px 4px; font-size: 12px; font-weight: 400;
+            font-family: {FONT_SANS};
+            selection-background-color: {C['accent']}; selection-color: {C['on_accent']};
+        }}
+        QLineEdit:hover {{ border-color: {C['border_hover']}; }}
+        QLineEdit:focus {{ border: 2px solid {C['border_focus']}; padding: 1px 3px; }}
+        QLineEdit:disabled {{
+            color: {C['btn_disabled_fg']}; background-color: {C['btn_disabled_bg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+def button_qss(bg, fg, border, hover_bg, hover_border, pressed_bg, pressed_border,
+               focus_border, fg_hover=None, radius=RADIUS_BTN, font_size=12,
+               font_weight=500) -> str:
+    fg_hover = fg_hover or fg
+    return f"""
+        QPushButton {{
+            background-color: {bg}; color: {fg};
+            border: 1px solid {border}; border-radius: {radius}px;
+            padding: 8px 16px; font-size: {font_size}px; font-weight: {font_weight};
+            font-family: {FONT_SANS};
+        }}
+        QPushButton:focus {{ border-color: {focus_border}; }}
+        QPushButton:hover {{ background-color: {hover_bg}; border-color: {hover_border}; color: {fg_hover}; }}
+        QPushButton:pressed {{ background-color: {pressed_bg}; border-color: {pressed_border}; }}
+        QPushButton:disabled {{
+            background-color: {C['btn_disabled_bg']}; color: {C['btn_disabled_fg']};
+            border-color: {C['btn_disabled_border']};
+        }}
+    """
+
+
+COMBO_QSS = f"""
+    QWidget#styledCombo {{
+        background-color: {C['bg_input']}; border: 1px solid {C['border']};
+        border-radius: {RADIUS_INPUT}px;
+    }}
+    QWidget#styledCombo:hover {{ border-color: {C['border_hover']}; }}
+    QWidget#styledCombo[open="true"] {{ border-color: {C['border_focus']}; }}
+    QWidget#styledCombo:disabled {{ background-color: {C['bg_panel']}; border-color: {C['border_light']}; }}
+    QLabel#comboDisplay {{
+        background-color: transparent; color: {C['text_primary']};
+        border: none; padding: 8px 4px 8px 12px; font-size: 12px;
+        font-weight: 400; font-family: {FONT_SANS};
+    }}
+    QLabel#comboDisplay:disabled {{ color: {C['text_disabled']}; }}
+    QPushButton#comboArrow {{
+        background-color: transparent; color: {C['text_secondary']};
+        border: none; border-radius: {RADIUS_SM}px;
+        font-size: 11px; font-weight: 400; padding: 0; font-family: {FONT_SANS};
+    }}
+    QPushButton#comboArrow:focus {{ border: 1px solid {C['border_focus']}; color: {C['text_primary']}; }}
+    QPushButton#comboArrow:hover {{
+        background-color: {C['bg_item_hover']}; color: {C['text_primary']};
+    }}
+    QPushButton#comboArrow:pressed {{ background-color: {C['bg_pressed']}; color: {C['accent_text']}; }}
+    QPushButton#comboArrow:disabled {{ color: {C['text_disabled']}; }}
+"""
+
+TAB_QSS = f"""
+    QFrame#tabPill {{
+        background-color: {C['bg_panel']};
+        border: 1px solid {C['border_light']};
+        border-radius: {RADIUS_BTN}px;
+    }}
+    QPushButton#tabBtnActive {{
+        background-color: {C['tab_active']}; color: {C['text_primary']};
+        border: 1px solid {C['tab_active_border']}; border-radius: {RADIUS_INPUT}px;
+        padding: 6px 14px; font-size: 12px; font-weight: 600;
+        font-family: {FONT_SANS};
+    }}
+    QPushButton#tabBtnActive:focus {{ border-color: {C['border_focus']}; }}
+    QPushButton#tabBtnActive:hover {{ background-color: {C['tab_active_hover']}; }}
+    QPushButton#tabBtnActive:pressed {{ background-color: {C['bg_pressed']}; }}
+    QPushButton#tabBtnActive:disabled {{ color: {C['text_disabled']}; border-color: {C['border_light']}; }}
+    QPushButton#tabBtnInactive {{
+        background-color: transparent; color: {C['text_secondary']};
+        border: 1px solid transparent; border-radius: {RADIUS_INPUT}px;
+        padding: 6px 14px; font-size: 12px; font-weight: 500;
+        font-family: {FONT_SANS};
+    }}
+    QPushButton#tabBtnInactive:focus {{ border-color: {C['border_focus']}; }}
+    QPushButton#tabBtnInactive:hover {{
+        background-color: {C['btn_bg']}; color: {C['text_primary']};
+        border-color: {C['btn_border']};
+    }}
+    QPushButton#tabBtnInactive:pressed {{ background-color: {C['bg_pressed']}; }}
+    QPushButton#tabBtnInactive:disabled {{ color: {C['text_disabled']}; }}
+"""
+
+SPIN_BTN_QSS = _spin_button_qss()
+SPIN_EDIT_QSS = _spin_edit_qss()
+
+
+# 全局代理样式：QSS 无图片资源时无法在 checked 指示器上绘制勾选标记，
+# 因此复选框指示器由 QPainter 自绘（尺寸、hover / focus / disabled / checked 全部显式处理）。
+class AppStyle(QProxyStyle):
+    """Fusion 代理样式，仅自绘 QCheckBox 指示器。"""
+
+    def __init__(self):
+        super().__init__(QStyleFactory.create("Fusion"))
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        if metric in (QStyle.PM_IndicatorWidth, QStyle.PM_IndicatorHeight):
+            return 14
+        if metric == QStyle.PM_CheckBoxLabelSpacing:
+            return SPACING_2
+        return super().pixelMetric(metric, option, widget)
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if element in (QStyle.PE_IndicatorCheckBox,
+                       QStyle.PE_IndicatorItemViewItemCheck):
+            self._draw_check(option, painter)
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+    def _draw_check(self, option, painter):
+        st = option.state
+        enabled = bool(st & QStyle.State_Enabled)
+        hover = bool(st & QStyle.State_MouseOver)
+        on = bool(st & QStyle.State_On)
+        down = bool(st & QStyle.State_Sunken)
+        focus = bool(st & QStyle.State_HasFocus)
+
+        size = 14.0
+        x = option.rect.x() + (option.rect.width() - size) / 2.0
+        y = option.rect.y() + (option.rect.height() - size) / 2.0
+        box = QRectF(x + 0.5, y + 0.5, size - 1.0, size - 1.0)
+
+        if not enabled:
+            bg = QColor(C["checkbox_disabled"]) if on else QColor(C["bg_sidebar"])
+            border = QColor(C["checkbox_disabled"]) if on else QColor(C["border_light"])
+        elif on:
+            bg = QColor(C["accent_pressed"] if down else
+                        (C["accent_hover"] if hover else C["accent"]))
+            border = QColor(C["accent_focus"]) if focus else bg
+        else:
+            bg = QColor(C["bg_sunken"] if down else C["bg_input"])
+            if focus or hover:
+                border = QColor(C["border_focus"])
+            else:
+                border = QColor(C["border_hover"])
+
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setPen(QPen(border, 1.0))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(box, RADIUS_SM, RADIUS_SM)
+        if on:
+            pen = QPen(QColor(C["text_log"]) if not enabled else QColor(C["on_accent"]), 1.8)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            path = QPainterPath()
+            path.moveTo(x + 3.6, y + 7.3)
+            path.lineTo(x + 5.9, y + 9.6)
+            path.lineTo(x + 10.5, y + 4.4)
+            painter.drawPath(path)
+        painter.restore()
 
 
 # ---- 自定义控件 ----
@@ -124,23 +400,12 @@ class RoundedCard(QFrame):
         super().__init__(parent)
         self.setStyleSheet(card_bg())
         self.setContentsMargins(0, 0, 0, 0)
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(20)
-        shadow.setXOffset(0)
-        shadow.setYOffset(4)
-        shadow.setColor(QColor(0, 0, 0, 100))
-        self.setGraphicsEffect(shadow)
 
 
 class StyledLabel(QLabel):
     def __init__(self, text="", font_size=11, color=None, bold=False, parent=None):
         super().__init__(text, parent)
-        c = color or C["text_secondary"]
-        w = "bold;" if bold else ""
-        self.setStyleSheet(
-            f"color: {c}; font-size: {font_size}pt; font-weight: {w}; "
-            f"font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;"
-        )
+        self.setStyleSheet(label_qss(color or C["text_secondary"], font_size, bold))
 
 
 class StyledSpinBox(QWidget):
@@ -155,48 +420,32 @@ class StyledSpinBox(QWidget):
         self._single_step = 1
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(SPACING_1)
 
-        btn_style = f"""
-            QPushButton {{
-                background-color: transparent; color: {C['text_secondary']}; border: none;
-                border-radius: 6px; font-size: 16px; font-weight: bold; padding: 0; line-height: 1;
-            }}
-            QPushButton:hover {{
-                background-color: {C['border_light']}; color: {C['accent']};
-            }}
-        """
         self._btn_down = QPushButton("−", self)
-        self._btn_down.setFixedSize(24, 28)
+        self._btn_down.setFixedSize(22, 26)
         self._btn_down.setCursor(Qt.PointingHandCursor)
-        self._btn_down.setStyleSheet(btn_style)
+        self._btn_down.setStyleSheet(SPIN_BTN_QSS)
         self._btn_down.clicked.connect(self._decrement)
 
         self._edit = QLineEdit(self)
         self._edit.setAlignment(Qt.AlignCenter)
         self._edit.setMaxLength(12)
         self._edit.setText(str(self._value))
-        self._edit.setStyleSheet(f"""
-            QLineEdit {{
-                background-color: {C['bg_input']}; color: {C['text_primary']};
-                border: 1px solid {C['border']}; border-radius: 6px;
-                padding: 2px 4px; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-            QLineEdit:focus {{ border: 1px solid {C['border_focus']}; }}
-        """)
+        self._edit.setStyleSheet(SPIN_EDIT_QSS)
         self._edit.returnPressed.connect(self._commit_value)
 
         self._btn_up = QPushButton("+", self)
-        self._btn_up.setFixedSize(24, 28)
+        self._btn_up.setFixedSize(22, 26)
         self._btn_up.setCursor(Qt.PointingHandCursor)
-        self._btn_up.setStyleSheet(btn_style)
+        self._btn_up.setStyleSheet(SPIN_BTN_QSS)
         self._btn_up.clicked.connect(self._increment)
 
         layout.addWidget(self._btn_down)
         layout.addWidget(self._edit)
         layout.addWidget(self._btn_up)
+        layout.addStretch(1)
 
         self._apply_edit_width()
 
@@ -254,48 +503,32 @@ class StyledDoubleSpinBox(QWidget):
         self._single_step = 1.0
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(2, 2, 2, 2)
-        layout.setSpacing(2)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(SPACING_1)
 
-        btn_style = f"""
-            QPushButton {{
-                background-color: transparent; color: {C['text_secondary']}; border: none;
-                border-radius: 6px; font-size: 16px; font-weight: bold; padding: 0; line-height: 1;
-            }}
-            QPushButton:hover {{
-                background-color: {C['border_light']}; color: {C['accent']};
-            }}
-        """
         self._btn_down = QPushButton("−")
-        self._btn_down.setFixedSize(24, 28)
+        self._btn_down.setFixedSize(22, 26)
         self._btn_down.setCursor(Qt.PointingHandCursor)
-        self._btn_down.setStyleSheet(btn_style)
+        self._btn_down.setStyleSheet(SPIN_BTN_QSS)
         self._btn_down.clicked.connect(self._decrement)
 
         self._edit = QLineEdit()
         self._edit.setAlignment(Qt.AlignCenter)
         self._edit.setMaxLength(12)
         self._edit.setText(str(self._value))
-        self._edit.setStyleSheet(f"""
-            QLineEdit {{
-                background-color: {C['bg_input']}; color: {C['text_primary']};
-                border: 1px solid {C['border']}; border-radius: 6px;
-                padding: 2px 4px; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-            QLineEdit:focus {{ border: 1px solid {C['border_focus']}; }}
-        """)
+        self._edit.setStyleSheet(SPIN_EDIT_QSS)
         self._edit.returnPressed.connect(self._commit_value)
 
         self._btn_up = QPushButton("+")
-        self._btn_up.setFixedSize(24, 28)
+        self._btn_up.setFixedSize(22, 26)
         self._btn_up.setCursor(Qt.PointingHandCursor)
-        self._btn_up.setStyleSheet(btn_style)
+        self._btn_up.setStyleSheet(SPIN_BTN_QSS)
         self._btn_up.clicked.connect(self._increment)
 
         layout.addWidget(self._btn_down)
         layout.addWidget(self._edit)
         layout.addWidget(self._btn_up)
+        layout.addStretch(1)
 
         self._apply_edit_width()
 
@@ -352,60 +585,51 @@ class StyledComboBox(QWidget):
         super().__init__(parent)
         self._items = []
         self._current_index = -1
+        self.setObjectName("styledCombo")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setStyleSheet(COMBO_QSS)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         self._display = QLabel("—")
-        self._display.setStyleSheet(f"""
-            QLabel {{
-                background-color: {C['bg_input']}; color: {C['text_primary']};
-                border: 1px solid {C['border']};
-                border-top-left-radius: 6px; border-bottom-left-radius: 6px;
-                padding: 4px 10px; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-            }}
-        """)
+        self._display.setObjectName("comboDisplay")
         self._display.setAlignment(Qt.AlignVCenter)
         layout.addWidget(self._display, stretch=1)
 
         self._arrow_btn = QPushButton("▼")
+        self._arrow_btn.setObjectName("comboArrow")
         self._arrow_btn.setFixedSize(28, 30)
         self._arrow_btn.setCursor(Qt.PointingHandCursor)
-        self._arrow_btn.setStyleSheet(f"""
-            QPushButton {{
-                background-color: transparent; color: {C['text_secondary']};
-                border: 1px solid {C['border']};
-                border-top-right-radius: 6px; border-bottom-right-radius: 6px;
-                font-size: 12px; padding: 0;
-            }}
-            QPushButton:hover {{
-                background-color: {C['border_light']}; color: {C['accent']};
-            }}
-        """)
         self._arrow_btn.clicked.connect(self._toggle_popup)
         layout.addWidget(self._arrow_btn)
 
         self._popup = QFrame(None, Qt.Popup | Qt.FramelessWindowHint)
         self._popup.setWindowFlags(Qt.Popup | Qt.FramelessWindowHint)
-        self._popup.setStyleSheet(f"QFrame {{ background-color: {C['bg_card']}; border: 1px solid {C['border']}; border-radius: {RADIUS_CARD}px; }}")
+        self._popup.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._popup.setStyleSheet("QFrame { background: transparent; border: none; }")
+        self._popup.installEventFilter(self)
         pl = QVBoxLayout(self._popup)
-        pl.setContentsMargins(2, 2, 2, 2)
+        pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(0)
 
         self._list_widget = QListWidget()
         self._list_widget.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._list_widget.setStyleSheet(f"""
             QListWidget {{
-                background-color: {C['bg_card']}; color: {C['text_primary']};
-                border: none; font-size: 12px;
-                font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;
-                padding: 2px;
+                background-color: {C['bg_popup']}; color: {C['text_primary']};
+                border: 1px solid {C['border']}; border-radius: {RADIUS_LG}px;
+                padding: 4px; font-size: 12px; font-family: {FONT_SANS};
+                outline: none;
             }}
-            QListWidget::item {{ min-height: 28px; padding: 2px 10px; border-radius: 4px; margin: 1px 4px; }}
-            QListWidget::item:selected {{ background-color: {C['accent']}; color: #fff; }}
-            QListWidget::item:hover:!selected {{ background-color: {C['bg_input']}; color: {C['text_primary']}; }}
+            QListWidget::item {{
+                min-height: 26px; padding: 6px 10px; border-radius: {RADIUS_INPUT}px;
+                color: {C['text_primary']};
+            }}
+            QListWidget::item:selected {{ background-color: {C['accent']}; color: {C['on_accent']}; }}
+            QListWidget::item:hover:!selected {{ background-color: {C['bg_item_hover']}; color: {C['text_primary']}; }}
+            QListWidget::item:disabled {{ color: {C['text_muted']}; }}
         """)
         self._list_widget.currentRowChanged.connect(self._on_select)
         pl.addWidget(self._list_widget)
@@ -466,11 +690,27 @@ class StyledComboBox(QWidget):
         self._popup.setWindowOpacity(0.0)
         self._anim.start()
         self._is_open = True
+        self.setProperty("open", True)
+        self.style().unpolish(self)
+        self.style().polish(self)
         self._list_widget.setFocus(Qt.PopupFocusReason)
 
     def _close_popup(self):
         self._popup.hide()
         self._is_open = False
+        self.setProperty("open", False)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def eventFilter(self, obj, event):
+        # 点外部或 Esc 时 Qt::Popup 会被系统直接隐藏，不走 _close_popup，这里同步复位边框态
+        if obj is self._popup and event.type() in (QEvent.Hide, QEvent.Close):
+            self._is_open = False
+            if self.property("open"):
+                self.setProperty("open", False)
+                self.style().unpolish(self)
+                self.style().polish(self)
+        return super().eventFilter(obj, event)
 
     def _on_select(self, row):
         if 0 <= row < len(self._items):
@@ -489,52 +729,87 @@ class StyledComboBox(QWidget):
 
 
 class StyledButton(QPushButton):
-    def __init__(self, text, bg_color=C["bg_card"], hover_color=None, radius=RADIUS_BTN, font_size=13, parent=None):
+    def __init__(self, text, bg_color=C["btn_bg"], hover_color=None, radius=RADIUS_BTN,
+                 font_size=12, parent=None, *, border_color=None,
+                 hover_border_color=None, pressed_color=None,
+                 pressed_border_color=None, text_color=None,
+                 hover_text_color=None, focus_border_color=None,
+                 font_weight=500):
         super().__init__(text, parent)
         self.setCursor(Qt.PointingHandCursor)
-        hc = hover_color or bg_color
-        self.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {bg_color}; color: {C["text_primary"]}; border: none;
-                border-radius: {radius}px; font-size: {font_size}px; font-weight: bold;
-                padding: 8px 20px; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
-                border-bottom: 2px solid rgba(0,0,0,0.3);
-            }}
-            QPushButton:hover {{ background-color: {hc}; }}
-            QPushButton:pressed {{ background-color: {bg_color}; opacity: 0.9; border-bottom: 1px solid rgba(0,0,0,0.3); }}
-            QPushButton:disabled {{ background-color: {C["border_light"]}; color: {C["text_muted"]}; border-bottom: 2px solid transparent; }}
-        """)
+        fg = text_color or C["text_primary"]
+        self.setStyleSheet(button_qss(
+            bg=bg_color,
+            fg=fg,
+            border=border_color or C["btn_border"],
+            hover_bg=hover_color or C["btn_hover"],
+            hover_border=hover_border_color or C["btn_hover_border"],
+            pressed_bg=pressed_color or C["btn_pressed"],
+            pressed_border=pressed_border_color or C["btn_pressed_border"],
+            focus_border=focus_border_color or C["border_focus"],
+            fg_hover=hover_text_color or fg,
+            radius=radius,
+            font_size=font_size,
+            font_weight=font_weight,
+        ))
 
 
 class AccentButton(StyledButton):
     def __init__(self, text, parent=None):
-        super().__init__(text, C["accent"], C["accent_hover"], parent=parent)
+        super().__init__(
+            text, C["accent"], C["accent_hover"], parent=parent,
+            border_color=C["accent"], hover_border_color=C["accent_hover"],
+            pressed_color=C["accent_pressed"],
+            pressed_border_color=C["accent_pressed"],
+            text_color=C["on_accent"], hover_text_color=C["on_accent"],
+            focus_border_color=C["accent_focus"], font_weight=600,
+        )
 
 
 class SuccessButton(StyledButton):
     def __init__(self, text, parent=None):
-        super().__init__(text, "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #239b56, stop:1 #2ecc71)", "#27ae60", parent=parent)
+        super().__init__(
+            text, C["success_bg"], C["success_hover"], parent=parent,
+            border_color=C["success_hover"],
+            hover_border_color=C["success"],
+            pressed_color=C["success_pressed"],
+            pressed_border_color=C["success_pressed"],
+            text_color=C["on_accent"], hover_text_color=C["on_accent"],
+            focus_border_color=C["success"], font_weight=600,
+        )
 
 
 class DangerButton(StyledButton):
     def __init__(self, text, parent=None):
-        super().__init__(text, "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #c0392b, stop:1 #e74c3c)", "#e74c3c", parent=parent)
+        super().__init__(
+            text, C["danger_bg"], C["danger_hover"], parent=parent,
+            border_color=C["danger_hover"], hover_border_color=C["danger"],
+            pressed_color=C["danger_pressed"],
+            pressed_border_color=C["danger_pressed"],
+            text_color=C["danger_fg"], hover_text_color=C["danger_fg"],
+            focus_border_color=C["danger"], font_weight=600,
+        )
 
 
 class ThinProgressBar(QProgressBar):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(6)
+        self.setFixedHeight(4)
         self.setTextVisible(False)
         self.setValue(0)
         self.setStyleSheet(f"""
-            QProgressBar {{ background-color: {C["border_light"]}; border: none; border-radius: 3px; }}
-            QProgressBar::chunk {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {C["accent"]}, stop:1 {C["purple"]}); border-radius: 3px; }}
+            QProgressBar {{
+                background-color: {C["border_light"]}; border: none;
+                border-radius: {RADIUS_XS}px;
+            }}
+            QProgressBar::chunk {{
+                background-color: {C["accent"]}; border-radius: {RADIUS_XS}px;
+            }}
         """)
 
 
 class StatusDot(QWidget):
-    """状态圆点配色：idle 灰，running/done 绿，error 红。"""
+    """状态圆点：idle 灰，running/done 绿，error 红；非 idle 时带 20% 透明度光环。"""
 
     def __init__(self, status="idle", parent=None):
         super().__init__(parent)
@@ -552,25 +827,81 @@ class StatusDot(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(Qt.NoPen)
+        if self.status != "idle":
+            glow = QColor(self.color)
+            glow.setAlpha(48)
+            p.setBrush(glow)
+            p.drawEllipse(0, 0, 10, 10)
         p.setBrush(QColor(self.color))
-        p.drawEllipse(1, 1, 8, 8)
+        p.drawEllipse(2, 2, 6, 6)
 
 
 class LogViewer(QTextEdit):
+    _LINE_COLORS = (
+        ("[ERR]", C["danger"]),
+        ("[ERROR]", C["danger"]),
+        ("[WARN]", C["warning"]),
+        ("[OK]", C["success"]),
+        ("[DONE]", C["success"]),
+        ("[STOP]", C["text_secondary"]),
+    )
+    _LINE_HEIGHT = 155.0
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
-        self.setFont(QFont("Consolas", 10))
+        f = QFont()
+        f.setFamilies(["JetBrains Mono", "Consolas", "monospace"])
+        f.setPixelSize(11)
+        self.setFont(f)
         self.setStyleSheet(f"""
             QTextEdit {{
-                background-color: {C["bg"]}; color: {C["text_secondary"]};
-                border: 1px solid {C["border_light"]}; border-radius: {RADIUS_INPUT}px;
-                padding: 10px 14px; line-height: 1.6;
+                background-color: {C["bg_log"]}; color: {C["text_log"]};
+                border: 1px solid {C["border_light"]}; border-radius: {RADIUS_LG}px;
+                padding: 12px 14px; font-family: {FONT_MONO}; font-size: 11px;
+                selection-background-color: {C["accent"]}; selection-color: {C["on_accent"]};
             }}
+            QTextEdit:focus {{ border-color: {C["border_hover"]}; }}
         """)
 
+    def _line_color(self, msg):
+        stripped = msg.lstrip()
+        for prefix, color in self._LINE_COLORS:
+            if stripped.startswith(prefix):
+                return color
+        return None
+
+    def _apply_line_height(self, start_block: int) -> None:
+        """给新插入的段落设置 1.55 倍行距（QSS 不支持 line-height）。"""
+        block = self.document().findBlockByNumber(max(0, start_block))
+        height_type = QTextBlockFormat.ProportionalHeight.value
+        while block.isValid():
+            fmt = block.blockFormat()
+            fmt.setLineHeight(self._LINE_HEIGHT, height_type)
+            QTextCursor(block).setBlockFormat(fmt)
+            block = block.next()
+
     def append_log(self, msg):
-        self.append(msg)
+        color = self._line_color(msg)
+        doc = self.document()
+        if color is None:
+            start_block = doc.lastBlock().blockNumber()
+            plain_fmt = QTextCharFormat()
+            plain_fmt.setForeground(QColor(C["text_log"]))
+            self.setCurrentCharFormat(plain_fmt)
+            self.append(msg)
+            self._apply_line_height(start_block)
+        else:
+            cur = self.textCursor()
+            cur.movePosition(QTextCursor.End)
+            if not doc.isEmpty():
+                cur.insertBlock()
+            lead = len(msg) - len(msg.lstrip(" "))
+            body = "&nbsp;" * lead + _html_escape(msg[lead:]).replace("\n", "<br>")
+            cur.insertHtml(
+                f'<span style="color:{color}; white-space:pre-wrap;">{body}</span>')
+            self.setTextCursor(cur)
+            self._apply_line_height(doc.lastBlock().blockNumber())
         sb = self.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -582,8 +913,14 @@ class PreviewImage(QLabel):
         self.setMinimumSize(360, 260)
         self.setMaximumSize(560, 380)
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet(f"QLabel {{ background-color: {C['bg']}; border: 2px dashed {C['border_light']}; border-radius: {RADIUS_CARD}px; color: {C['text_muted']}; font-size: 13px; }}")
-        self.setText("📷  选择视频或图片集以预览")
+        self.setStyleSheet(f"""
+            QLabel {{
+                background-color: {C['bg']}; border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px; color: {C['text_muted']};
+                font-size: 12px; font-family: {FONT_SANS};
+            }}
+        """)
+        self.setText("选择视频或图片集以预览")
 
     def set_image(self, img):
         if len(img.shape) == 2:
@@ -603,10 +940,10 @@ class TrajectoryPage(QWidget):
         super().__init__(parent)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(14)
+        layout.setSpacing(SPACING_3)
 
         header = QHBoxLayout()
-        header.addWidget(StyledLabel("🧭 重建结果", font_size=14, bold=True, color=C["title"]))
+        header.addWidget(StyledLabel("重建结果", font_size=14, bold=True, color=C["title"]))
         header.addStretch()
         self.stat_label = StyledLabel("等待重建…", font_size=11, color=C["text_muted"])
         header.addWidget(self.stat_label)
@@ -615,12 +952,18 @@ class TrajectoryPage(QWidget):
         tc = RoundedCard()
         tl = QVBoxLayout(tc)
         tl.setContentsMargins(16, 14, 16, 14)
-        tl.setSpacing(10)
-        tl.addWidget(StyledLabel("相机轨迹（XZ 平面，俯视）", font_size=12, bold=True, color=C["text_secondary"]))
+        tl.setSpacing(SPACING_2)
+        tl.addWidget(StyledLabel("相机轨迹（XZ 平面，俯视）", font_size=12, bold=True, color=C["text_primary"]))
         self.traj_image = QLabel()
         self.traj_image.setAlignment(Qt.AlignCenter)
         self.traj_image.setMinimumHeight(240)
-        self.traj_image.setStyleSheet(f"background-color: {C['bg']}; border: 1px solid {C['border_light']}; border-radius: {RADIUS_CARD}px; color: {C['text_muted']};")
+        self.traj_image.setStyleSheet(f"""
+            QLabel {{
+                background-color: {C['bg']}; border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px; color: {C['text_muted']};
+                font-size: 12px; font-family: {FONT_SANS};
+            }}
+        """)
         self.traj_image.setText("暂无数据")
         tl.addWidget(self.traj_image, stretch=1)
         layout.addWidget(tc, stretch=1)
@@ -628,12 +971,18 @@ class TrajectoryPage(QWidget):
         pc = RoundedCard()
         pl = QVBoxLayout(pc)
         pl.setContentsMargins(16, 14, 16, 14)
-        pl.setSpacing(10)
-        pl.addWidget(StyledLabel("稀疏点云（XZ 平面投影）", font_size=12, bold=True, color=C["text_secondary"]))
+        pl.setSpacing(SPACING_2)
+        pl.addWidget(StyledLabel("稀疏点云（XZ 平面投影）", font_size=12, bold=True, color=C["text_primary"]))
         self.pc_image = QLabel()
         self.pc_image.setAlignment(Qt.AlignCenter)
         self.pc_image.setMinimumHeight(240)
-        self.pc_image.setStyleSheet(f"background-color: {C['bg']}; border: 1px solid {C['border_light']}; border-radius: {RADIUS_CARD}px; color: {C['text_muted']};")
+        self.pc_image.setStyleSheet(f"""
+            QLabel {{
+                background-color: {C['bg']}; border: 1px solid {C['border_light']};
+                border-radius: {RADIUS_LG}px; color: {C['text_muted']};
+                font-size: 12px; font-family: {FONT_SANS};
+            }}
+        """)
         self.pc_image.setText("暂无数据")
         pl.addWidget(self.pc_image, stretch=1)
         layout.addWidget(pc, stretch=1)
@@ -643,10 +992,12 @@ class TrajectoryPage(QWidget):
             "axes.facecolor": C["bg"],
             "axes.edgecolor": C["border"],
             "axes.labelcolor": C["text_secondary"],
+            "axes.titlecolor": C["title"],
+            "text.color": C["text_secondary"],
             "xtick.color": C["text_muted"],
             "ytick.color": C["text_muted"],
-            "grid.color": C["border"],
-            "grid.alpha": 0.5,
+            "grid.color": C["border_light"],
+            "grid.alpha": 0.9,
             "grid.linestyle": "--",
             "grid.linewidth": 0.6,
             "font.family": "sans-serif",
@@ -697,17 +1048,17 @@ class TrajectoryPage(QWidget):
             else:
                 xs = centers[:, 0]
                 zs = centers[:, 2]
-                ax.plot(xs, zs, color="#3498db", linewidth=1.6, alpha=0.85,
+                ax.plot(xs, zs, color=C["accent"], linewidth=1.6, alpha=0.9,
                         marker="o", markersize=3, markeredgewidth=0)
-                ax.scatter([xs[0]], [zs[0]], c="#2ecc71", s=42, zorder=5,
-                           edgecolors="#0f1724", linewidths=1.0, label="起点")
-                ax.scatter([xs[-1]], [zs[-1]], c="#e74c3c", s=42, zorder=5,
-                           edgecolors="#0f1724", linewidths=1.0, label="终点")
+                ax.scatter([xs[0]], [zs[0]], c=C["success"], s=42, zorder=5,
+                           edgecolors=C["bg"], linewidths=1.0, label="起点")
+                ax.scatter([xs[-1]], [zs[-1]], c=C["danger"], s=42, zorder=5,
+                           edgecolors=C["bg"], linewidths=1.0, label="终点")
                 ax.set_xlabel("X", color=C["text_secondary"], fontsize=11, labelpad=8)
                 ax.set_ylabel("Z", color=C["text_secondary"], fontsize=11, labelpad=8)
                 ax.set_title(f"相机轨迹 · {centers.shape[0]} 个位姿",
                              color=C["title"], fontsize=13, pad=12)
-                ax.grid(True, linestyle="--", linewidth=0.6, alpha=0.5)
+                ax.grid(True, linestyle="--", linewidth=0.6, alpha=0.9)
                 ax.set_aspect("equal", adjustable="datalim")
                 ax.legend(facecolor=C["bg_card"], edgecolor=C["border"],
                           labelcolor=C["text_secondary"], fontsize=9, loc="best")
@@ -736,17 +1087,17 @@ class TrajectoryPage(QWidget):
                 else:
                     pts_plot = pts
                 ax.scatter(pts_plot[:, 0], pts_plot[:, 2],
-                           s=1.6, c="#9b59b6", alpha=0.55,
+                           s=1.6, c=C["point_cloud"], alpha=0.55,
                            edgecolors="none", marker=".")
                 if centers.shape[0] >= 1:
                     ax.plot(centers[:, 0], centers[:, 2],
-                            color="#3498db", linewidth=1.2, alpha=0.85,
+                            color=C["accent"], linewidth=1.2, alpha=0.9,
                             marker="o", markersize=3, markeredgewidth=0)
                 ax.set_xlabel("X", color=C["text_secondary"], fontsize=11, labelpad=8)
                 ax.set_ylabel("Z", color=C["text_secondary"], fontsize=11, labelpad=8)
                 ax.set_title(f"稀疏点云 · {pts.shape[0]} 点",
                              color=C["title"], fontsize=13, pad=12)
-                ax.grid(True, linestyle="--", linewidth=0.6, alpha=0.5)
+                ax.grid(True, linestyle="--", linewidth=0.6, alpha=0.9)
                 ax.set_aspect("equal", adjustable="datalim")
 
             fig.tight_layout()
@@ -849,13 +1200,13 @@ class PipelineWorker(QThread):
             _mismatch = frame_meta.check_meta(meta_path, current_meta)
             if _mismatch:
                 self._log(
-                    f"  ⚠️  提取参数变化（{'; '.join(_mismatch)}），"
+                    f"  [WARN] 提取参数变化（{'; '.join(_mismatch)}），"
                     f"重新提取帧并作废下游缓存"
                 )
                 has_frames = False
                 has_poses = False
                 for _name in frame_meta.invalidate_downstream(workdir):
-                    self._log(f"  🗑  已删除过期文件 {_name}")
+                    self._log(f"  [INFO] 已删除过期文件 {_name}")
         elif has_frames:
             self._log("  提示: 复用旧帧缓存（无 frame_meta.json，未校验提取参数）")
 
@@ -968,7 +1319,7 @@ class PipelineWorker(QThread):
                         cached_frame_status = _m.get("frame_status")
                         cached_dist = _m.get("dist")
                     except Exception as e:
-                        self._log(f"  ⚠️  读取 sfm_meta.json 失败: {e}")
+                        self._log(f"  [WARN] 读取 sfm_meta.json 失败: {e}")
 
                 n_loaded_valid = sum(1 for p in poses if p is not None)
                 self._log(
@@ -976,7 +1327,7 @@ class PipelineWorker(QThread):
                     f"{len(poses)} 帧（有效 {n_loaded_valid}），跳过位姿估计"
                 )
             except Exception as e:
-                self._log(f"  ⚠️  读取 SfM 快照失败: {e}，重新估算")
+                self._log(f"  [WARN] 读取 SfM 快照失败: {e}，重新估算")
                 has_poses = False
 
         if not has_poses:
@@ -1058,6 +1409,10 @@ class PipelineWorker(QThread):
                     self_calib_iter=bool(c.get("self_calib_iter", False)),
                     rot_edge_weight=float(c.get("rot_edge_weight", 100.0)),
                     pose_outlier_deg=float(c.get("pose_outlier_deg", 12.0)),
+                    ba_threads=int(c.get("ba_threads", 1)),
+                    feat_workers=(int(c.get("feat_workers", 0)) or None),
+                    use_accel=bool(c.get("use_accel", True)),
+                    pnp_probe=bool(c.get("pnp_probe", False)),
                 )
                 K = sfm_result.intrinsics.K
                 poses = sfm_result.poses
@@ -1077,7 +1432,7 @@ class PipelineWorker(QThread):
                 _n_lost = _st.get(FrameStatus.LOST, 0) + _st.get(FrameStatus.INVALID, 0)
                 if _n_lost > len(frame_paths) * 0.4:
                     self._log(
-                        f"  ⚠️  超过 40% 的帧丢失/无效（{_n_lost} / {len(frame_paths)}），"
+                        f"  [WARN] 超过 40% 的帧丢失/无效（{_n_lost} / {len(frame_paths)}），"
                         f"建议更换素材。"
                     )
 
@@ -1105,7 +1460,7 @@ class PipelineWorker(QThread):
                                    np.asarray(sfm_result.intrinsics.dist).ravel()]),
                 }, ensure_ascii=False))
             except Exception as e:
-                self._log(f"  ⚠️  写入 sfm_meta.json 失败: {e}")
+                self._log(f"  [WARN] 写入 sfm_meta.json 失败: {e}")
 
         while len(poses) < len(frame_paths):
             poses.append(None)
@@ -1155,6 +1510,15 @@ class PipelineWorker(QThread):
                     f"耗时 {time.time() - t_cache:.1f}s）"
                 )
 
+            dense_path = str(output_dir / "dense_points.ply")
+            _dp = Path(dense_path)
+            if _dp.exists():
+                try:
+                    _dp.unlink()
+                    self._log(f"  已删除旧的稠密点云: {dense_path}")
+                except OSError as e:
+                    self._log(f"  [WARN] 无法删除旧的稠密点云 {dense_path}: {e}")
+
             try:
                 from dense import dense_reconstruct, DenseConfig, DenseAbortedError
             except ImportError as e:
@@ -1176,8 +1540,6 @@ class PipelineWorker(QThread):
                     voxel_ratio=float(c.get("dense_voxel_ratio", 0.005)),
                     fusion_min_views=int(c.get("dense_min_views", 1)),
                 )
-                dense_path = str(output_dir / "dense_points.ply")
-
                 def _dense_prog(i, total, msg):
                     if total > 0:
                         pct = 55 + int(i / total * 35)
@@ -1195,7 +1557,7 @@ class PipelineWorker(QThread):
                         stop_event=self._stop_event,
                     )
                     self._log(
-                        f"  ✓ 稠密点云: {dense_path}"
+                        f"  [OK] 稠密点云: {dense_path}"
                         f"（{dense_result.num_points} 点，"
                         f"{dense_result.num_pairs_used}/{dense_result.num_pairs_total} 对成功，"
                         f"缓存命中 {dense_result.num_pairs_cached}，"
@@ -1203,7 +1565,7 @@ class PipelineWorker(QThread):
                     )
                 except DenseAbortedError:
                     # 稠密中断不丢弃稀疏成果：继续走导出流程
-                    self._log("  ⏹ 稠密重建已中断，缓存已保存（下次将跳过已算的帧对）")
+                    self._log("  [STOP] 稠密重建已中断，缓存已保存（下次将跳过已算的帧对）")
                     self._log("  继续导出稀疏结果……")
                     dense_result = None
                 except Exception as e:
@@ -1220,19 +1582,19 @@ class PipelineWorker(QThread):
 
         try:
             write_ply(str(ply_path), np.asarray(sparse_points))
-            self._log(f"  ✓ 稀疏点云: {ply_path}")
+            self._log(f"  [OK] 稀疏点云: {ply_path}")
         except Exception as e:
             self._log(f"  [WARN] 稀疏点云导出失败: {e}")
 
         try:
             write_cameras_txt(str(cam_path), poses)
-            self._log(f"  ✓ 相机位姿: {cam_path}")
+            self._log(f"  [OK] 相机位姿: {cam_path}")
         except Exception as e:
             self._log(f"  [WARN] 相机导出失败: {e}")
 
         try:
             write_intrinsics_json(str(intr_path), K, w, h)
-            self._log(f"  ✓ 内参: {intr_path}")
+            self._log(f"  [OK] 内参: {intr_path}")
         except Exception as e:
             self._log(f"  [WARN] 内参导出失败: {e}")
 
@@ -1255,17 +1617,22 @@ class PipelineWorker(QThread):
                 "image_width": int(w),
                 "image_height": int(h),
             }
+            report.update(report_extras(
+                poses, K, sparse_points,
+                (sfm_result.obs_per_point if sfm_result is not None else None),
+                (sfm_result.frame_status if sfm_result is not None
+                 else cached_frame_status)))
             report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False))
-            self._log(f"  ✓ 报告: {report_path}")
+            self._log(f"  [OK] 报告: {report_path}")
         except Exception as e:
             self._log(f"  [WARN] 报告导出失败: {e}")
 
-        self._log(f"\n完成！输出目录: {os.path.abspath(output_dir)}")
+        self._log(f"\n[DONE] 完成！输出目录: {os.path.abspath(output_dir)}")
         if _cache_stats is not None:
             try:
                 _st = _cache_stats()
                 self._log(
-                    f"🧠  帧缓存统计: 命中 {_st['hits']} / 未命中 {_st['misses']}"
+                    f"[INFO] 帧缓存统计: 命中 {_st['hits']} / 未命中 {_st['misses']}"
                     f"（命中率 {_st['hit_rate'] * 100:.1f}%），"
                     f"驱逐 {_st['evictions']}，"
                     f"占用 {_st['bytes'] / 1048576:.1f} / "
@@ -1282,6 +1649,9 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
+        app = QApplication.instance()
+        if app is not None and not isinstance(app.style(), AppStyle):
+            app.setStyle(AppStyle())
         self.worker = None
         self.setWindowTitle("视频 / 图片集 → SfM 稀疏/稠密重建")
         self.resize(1300, 820)
@@ -1293,9 +1663,24 @@ class MainWindow(QMainWindow):
         self._resize_timer = None
         self._build_ui()
         self._apply_theme()
+        self._install_scrollbar_hover()
+
+    def _install_scrollbar_hover(self) -> None:
+        for sb in self.findChildren(QScrollBar):
+            sb.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        # 悬停滚动条时点亮滑块（QSS 的 QScrollBar:hover 后代写法在 Qt 中不生效，改用动态属性）
+        if (isinstance(obj, QScrollBar)
+                and event.type() in (QEvent.Enter, QEvent.Leave)):
+            obj.setProperty("hovered", event.type() == QEvent.Enter)
+            obj.style().unpolish(obj)
+            obj.style().polish(obj)
+        return super().eventFilter(obj, event)
 
     def _build_ui(self):
         central = QWidget()
+        central.setObjectName("centralRoot")
         self.setCentralWidget(central)
         main_layout = QHBoxLayout(central)
         main_layout.setSpacing(0)
@@ -1303,8 +1688,9 @@ class MainWindow(QMainWindow):
 
         sidebar = RoundedCard()
         sidebar.setFixedWidth(410)
-        sidebar.setStyleSheet(f"background-color: {C['bg_sidebar']}; border-right: 1px solid {C['border']}; border-radius: 0;")
-        sidebar.setGraphicsEffect(None)
+        sidebar.setStyleSheet(
+            f"RoundedCard {{ background-color: {C['bg_sidebar']}; "
+            f"border: none; border-right: 1px solid {C['border']}; border-radius: 0; }}")
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.setSpacing(0)
@@ -1312,7 +1698,7 @@ class MainWindow(QMainWindow):
         header_widget = QWidget()
         header_layout = QVBoxLayout(header_widget)
         header_layout.setContentsMargins(20, 20, 20, 0)
-        header_layout.setSpacing(4)
+        header_layout.setSpacing(SPACING_1)
 
         self.title_label = StyledLabel("SfM Reconstruction", font_size=18, bold=True, color=C["title"])
         header_layout.addWidget(self.title_label)
@@ -1328,7 +1714,7 @@ class MainWindow(QMainWindow):
 
         sep_top = QFrame()
         sep_top.setFixedHeight(1)
-        sep_top.setStyleSheet(f"background-color: {C['border']}; margin: 8px 0;")
+        sep_top.setStyleSheet(f"background-color: {C['border_light']}; margin: 8px 0;")
         header_layout.addWidget(sep_top)
         sidebar_layout.addWidget(header_widget)
 
@@ -1338,29 +1724,33 @@ class MainWindow(QMainWindow):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         scroll.verticalScrollBar().setStyleSheet(f"""
-            QScrollBar:vertical {{ background: {C['bg_sidebar']}; width: 6px; }}
-            QScrollBar::handle:vertical {{ background: {C['border']}; border-radius: 3px; min-height: 24px; }}
-            QScrollBar::handle:vertical:hover {{ background: {C['text_secondary']}; }}
-            QScrollBar::add-line, QScrollBar::sub-line {{ height: 0px; }}
+            QScrollBar:vertical {{ background: transparent; width: 6px; border: none; margin: 0; }}
+            QScrollBar::handle:vertical {{ background: transparent; border-radius: 3px; min-height: 24px; }}
+            QScrollBar[hovered="true"]::handle:vertical {{ background: {C['tab_active_border']}; }}
+            QScrollBar::handle:vertical:hover {{ background: {C['scrollbar_hover']}; }}
+            QScrollBar::handle:vertical:pressed {{ background: {C['scrollbar_hover']}; }}
+            QScrollBar::handle:vertical:disabled {{ background: transparent; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ height: 0px; width: 0px; border: none; background: none; }}
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
         """)
 
         scroll_content = QWidget()
         scroll_layout = QVBoxLayout(scroll_content)
         scroll_layout.setContentsMargins(20, 12, 20, 20)
-        scroll_layout.setSpacing(16)
+        scroll_layout.setSpacing(SPACING_4)
 
         self._add_input_section(scroll_layout)
         self._add_param_section(scroll_layout)
 
         sep2 = QFrame()
         sep2.setFixedHeight(1)
-        sep2.setStyleSheet(f"background-color: {C['border']}; margin: 4px 0;")
+        sep2.setStyleSheet(f"background-color: {C['border_light']}; margin: 4px 0;")
         scroll_layout.addWidget(sep2)
 
         btn_area = QWidget()
         bl = QVBoxLayout(btn_area)
         bl.setContentsMargins(0, 0, 0, 0)
-        bl.setSpacing(10)
+        bl.setSpacing(SPACING_2)
 
         self.start_btn = SuccessButton("▶ 开始重建")
         self.start_btn.setFixedHeight(42)
@@ -1378,8 +1768,8 @@ class MainWindow(QMainWindow):
         prog_area = QWidget()
         pl = QVBoxLayout(prog_area)
         pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(4)
-        self.progress_label = StyledLabel("就绪", font_size=10, color=C["text_secondary"])
+        pl.setSpacing(SPACING_1)
+        self.progress_label = StyledLabel("就绪", font_size=10, color=C["text_muted"])
         self.progress_bar = ThinProgressBar()
         pl.addWidget(self.progress_label)
         pl.addWidget(self.progress_bar)
@@ -1398,41 +1788,33 @@ class MainWindow(QMainWindow):
         tab_bar = QWidget()
         tbl = QHBoxLayout(tab_bar)
         tbl.setContentsMargins(20, 12, 20, 0)
+        tbl.setSpacing(0)
 
-        tab_style = """
-            QPushButton#tabBtnActive {
-                background-color: transparent; color: #e8ecf1;
-                border-bottom: 2px solid #3498db;
-                border-top: none; border-left: none; border-right: none;
-                border-radius: 0; padding: 6px 16px; font-size: 13px; font-weight: bold;
-            }
-            QPushButton#tabBtnInactive {
-                background-color: transparent; color: #8b949e;
-                border-bottom: 2px solid transparent;
-                border-top: none; border-left: none; border-right: none;
-                border-radius: 0; padding: 6px 16px; font-size: 13px;
-            }
-            QPushButton#tabBtnInactive:hover { color: #e8ecf1; }
-        """
+        tab_pill = QFrame()
+        tab_pill.setObjectName("tabPill")
+        pill_layout = QHBoxLayout(tab_pill)
+        pill_layout.setContentsMargins(3, 3, 3, 3)
+        pill_layout.setSpacing(SPACING_1)
 
-        self.tab_btn_preview = StyledButton("🖼 帧预览", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
+        self.tab_btn_preview = StyledButton("帧预览", font_size=12)
         self.tab_btn_preview.setObjectName("tabBtnActive")
-        self.tab_btn_preview.setStyleSheet(tab_style)
+        self.tab_btn_preview.setStyleSheet("")
         self.tab_btn_preview.clicked.connect(lambda: self._switch_tab(0))
 
-        self.tab_btn_logs = StyledButton("📋 运行日志", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
+        self.tab_btn_logs = StyledButton("运行日志", font_size=12)
         self.tab_btn_logs.setObjectName("tabBtnInactive")
-        self.tab_btn_logs.setStyleSheet(tab_style)
+        self.tab_btn_logs.setStyleSheet("")
         self.tab_btn_logs.clicked.connect(lambda: self._switch_tab(1))
 
-        self.tab_btn_traj = StyledButton("🧭 重建结果", C["bg_panel"], C["border"], RADIUS_INPUT, 12)
+        self.tab_btn_traj = StyledButton("重建结果", font_size=12)
         self.tab_btn_traj.setObjectName("tabBtnInactive")
-        self.tab_btn_traj.setStyleSheet(tab_style)
+        self.tab_btn_traj.setStyleSheet("")
         self.tab_btn_traj.clicked.connect(lambda: self._switch_tab(2))
 
-        tbl.addWidget(self.tab_btn_preview)
-        tbl.addWidget(self.tab_btn_logs)
-        tbl.addWidget(self.tab_btn_traj)
+        pill_layout.addWidget(self.tab_btn_preview)
+        pill_layout.addWidget(self.tab_btn_logs)
+        pill_layout.addWidget(self.tab_btn_traj)
+        tbl.addWidget(tab_pill)
         tbl.addStretch()
         rl.addWidget(tab_bar)
 
@@ -1447,7 +1829,7 @@ class MainWindow(QMainWindow):
         preview_page = QWidget()
         ppl = QVBoxLayout(preview_page)
         ppl.setContentsMargins(20, 16, 20, 16)
-        ppl.setSpacing(12)
+        ppl.setSpacing(SPACING_3)
         self.preview_widget = PreviewImage()
         ppl.addWidget(self.preview_widget, alignment=Qt.AlignCenter)
 
@@ -1459,22 +1841,22 @@ class MainWindow(QMainWindow):
         self.thumb_inner = QWidget()
         self.thumb_layout = QVBoxLayout(self.thumb_inner)
         self.thumb_layout.setAlignment(Qt.AlignCenter)
-        self.thumb_layout.setSpacing(8)
+        self.thumb_layout.setSpacing(SPACING_2)
         self.thumb_scroll.setWidget(self.thumb_inner)
         ppl.addWidget(self.thumb_scroll)
 
         pager = QHBoxLayout()
-        pager.setSpacing(12)
+        pager.setSpacing(SPACING_3)
         pager.setAlignment(Qt.AlignCenter)
 
-        self.prev_page_btn = StyledButton("◀ 上一页", C["bg_card"], C["border"], RADIUS_INPUT, 11)
+        self.prev_page_btn = StyledButton("◀ 上一页", font_size=12)
         self.prev_page_btn.setFixedWidth(96)
         self.prev_page_btn.clicked.connect(self._preview_prev_page)
 
         self.page_label = StyledLabel("帧 0-0 / 0", font_size=11, color=C["text_muted"])
         self.page_label.setAlignment(Qt.AlignCenter)
 
-        self.next_page_btn = StyledButton("下一页 ▶", C["bg_card"], C["border"], RADIUS_INPUT, 11)
+        self.next_page_btn = StyledButton("下一页 ▶", font_size=12)
         self.next_page_btn.setFixedWidth(96)
         self.next_page_btn.clicked.connect(self._preview_next_page)
 
@@ -1501,14 +1883,13 @@ class MainWindow(QMainWindow):
 
     def _make_path_row(self, name, default="", browse_kind=None):
         edit = QLineEdit(default)
-        edit.setStyleSheet(f"{input_fg()} min-height: 32px;")
         btn = AccentButton("浏览")
         btn.setFixedWidth(64)
         btn.clicked.connect(lambda _, e=edit, k=browse_kind or name: self._browse_file(k, e))
         row = QHBoxLayout()
         row.addWidget(edit)
         row.addWidget(btn)
-        row.setSpacing(8)
+        row.setSpacing(SPACING_2)
         setattr(self, f"{name}_edit", edit)
         setattr(self, f"{name}_btn", btn)
         return row
@@ -1516,31 +1897,38 @@ class MainWindow(QMainWindow):
     def _make_step_header(self, title: str) -> QWidget:
         w = QWidget()
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(0, 8, 0, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, SPACING_2, 0, 0)
+        lay.setSpacing(SPACING_2)
 
-        lay.addWidget(StyledLabel(title, font_size=11, bold=True, color=C["accent"]))
+        lay.addWidget(StyledLabel(title, font_size=11, bold=True, color=C["accent_text"]))
 
         line = QFrame()
         line.setFixedHeight(1)
-        line.setStyleSheet(f"background-color: {C['border']};")
+        line.setStyleSheet(f"background-color: {C['border_light']};")
         lay.addWidget(line, stretch=1)
         return w
 
     def _make_form(self) -> QFormLayout:
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(SPACING_2)
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignLeft)
         form.setContentsMargins(0, 0, 0, 0)
         return form
 
+    def _apply_form_label_width(self, form: QFormLayout) -> None:
+        """统一表单标签最小宽度，让所有控件左缘对齐同一条竖线。"""
+        for row in range(form.rowCount()):
+            item = form.itemAt(row, QFormLayout.LabelRole)
+            if item is not None and item.widget() is not None:
+                item.widget().setMinimumWidth(FORM_LABEL_WIDTH)
+
     def _add_input_section(self, parent_layout):
         card = RoundedCard()
         cl = QVBoxLayout(card)
         cl.setContentsMargins(16, 14, 16, 14)
-        cl.setSpacing(10)
-        cl.addWidget(StyledLabel("📁 输入 / 输出 · 开始前设置", font_size=12, bold=True, color=C["title"]))
+        cl.setSpacing(SPACING_3)
+        cl.addWidget(StyledLabel("输入 / 输出 · 开始前设置", font_size=12, bold=True, color=C["title"]))
 
         form = self._make_form()
 
@@ -1565,6 +1953,7 @@ class MainWindow(QMainWindow):
         form.addRow(StyledLabel("工作目录:", font_size=11, color=C["text_secondary"]),
                     self._make_path_row("workdir", default="./workdir", browse_kind="dir"))
 
+        self._apply_form_label_width(form)
         cl.addLayout(form)
 
         self.cache_hint = StyledLabel("", font_size=10, color=C["text_muted"])
@@ -1615,11 +2004,10 @@ class MainWindow(QMainWindow):
         # 切换类型后原路径多半失效，清掉避免误用
         if prev != image_mode:
             self.source_edit.clear()
-            self.preview_widget.setText("📷  选择视频或图片集以预览")
+            self.preview_widget.setText("选择视频或图片集以预览")
 
     def _refresh_cache_hint(self):
         wd = self.workdir_edit.text().strip() or "./workdir"
-        base = "font-size: 10pt; font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;"
         has_poses = (
             Path(wd, "intrinsics.npy").exists()
             and Path(wd, "poses.npy").exists()
@@ -1627,14 +2015,14 @@ class MainWindow(QMainWindow):
         )
         has_frames = Path(wd, "frame_paths.txt").exists() and Path(wd, "frames").exists()
         if has_poses:
-            self.cache_hint.setText("🗂 检测到 SfM 快照（intrinsics / poses / sparse_points）：将跳过位姿估计")
-            self.cache_hint.setStyleSheet(f"color: {C['success']}; {base}")
+            self.cache_hint.setText("检测到 SfM 快照（intrinsics / poses / sparse_points）：将跳过位姿估计")
+            self.cache_hint.setStyleSheet(label_qss(C["success"], 10))
         elif has_frames:
-            self.cache_hint.setText("🗂 检测到帧缓存：将跳过抽帧")
-            self.cache_hint.setStyleSheet(f"color: {C['accent']}; {base}")
+            self.cache_hint.setText("检测到帧缓存：将跳过抽帧")
+            self.cache_hint.setStyleSheet(label_qss(C["accent_text"], 10))
         else:
             self.cache_hint.setText("○ 未检测到缓存：将从头开始")
-            self.cache_hint.setStyleSheet(f"color: {C['text_muted']}; {base}")
+            self.cache_hint.setStyleSheet(label_qss(C["text_muted"], 10))
 
     def _sync_global_match_enabled(self, *_):
         """全局匹配依赖回环 BoW；回环关闭时词袋不训练，勾了也不会执行。"""
@@ -1671,8 +2059,8 @@ class MainWindow(QMainWindow):
         card = RoundedCard()
         cl = QVBoxLayout(card)
         cl.setContentsMargins(16, 14, 16, 14)
-        cl.setSpacing(10)
-        cl.addWidget(StyledLabel("⚙️ 重建参数", font_size=12, bold=True, color=C["title"]))
+        cl.setSpacing(SPACING_3)
+        cl.addWidget(StyledLabel("重建参数", font_size=12, bold=True, color=C["title"]))
 
         # ---- 运行模式 ----
         cl.addWidget(self._make_step_header("运行模式"))
@@ -1692,6 +2080,7 @@ class MainWindow(QMainWindow):
         f0 = self._make_form()
         f0.addRow(StyledLabel("模式:", font_size=11, color=C["text_secondary"]),
                   self.mode_combo)
+        self._apply_form_label_width(f0)
         cl.addLayout(f0)
 
         # ---- 帧提取 ----
@@ -1725,6 +2114,7 @@ class MainWindow(QMainWindow):
         f1.addRow(StyledLabel("最少帧数:", font_size=11, color=C["text_secondary"]), self.min_frames_spin)
         self._max_frames_label = StyledLabel("最多帧数:", font_size=11, color=C["text_secondary"])
         f1.addRow(self._max_frames_label, self.max_frames_spin)
+        self._apply_form_label_width(f1)
         cl.addLayout(f1)
 
         # 记录"仅视频有效"的行，供输入类型切换时显隐
@@ -1755,14 +2145,12 @@ class MainWindow(QMainWindow):
 
         self.focal_guess_cb = QCheckBox("使用初始焦距猜测")
         self.focal_guess_cb.setChecked(True)
-        self.focal_guess_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.focal_guess_cb.setToolTip(
             "以 1.0×图像长边作为初始像素焦距（约 53° 长边方向 FOV）。"
         )
 
         self.loop_cb = QCheckBox("启用回环检测")
         self.loop_cb.setChecked(True)
-        self.loop_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.loop_cb.setToolTip(
             "基于词袋（BoW）+ PnP RANSAC 几何验证检测回环。\n"
             "短序列或纯前向拍摄可关闭以加速。"
@@ -1771,16 +2159,11 @@ class MainWindow(QMainWindow):
 
         self.pgo_cb = QCheckBox("启用位姿图优化")
         self.pgo_cb.setChecked(True)
-        self.pgo_cb.setStyleSheet(f"color: {C['text_primary']}; font-size: 11px; font-weight: 500;")
         self.pgo_cb.setToolTip("在全局 BA 之后对关键帧位姿做位姿图优化（Huber 核）。")
         self.pgo_label = StyledLabel("位姿图优化:", font_size=11, color=C["text_secondary"])
 
         self.global_match_cb = QCheckBox("启用全局匹配")
         self.global_match_cb.setChecked(False)
-        # 同一个坑：回环关闭时这个框会被禁用，裸 color 会让它看着仍可点
-        self.global_match_cb.setStyleSheet(
-            f"QCheckBox {{ color: {C['text_primary']}; font-size: 11px; font-weight: 500; }}"
-            f"QCheckBox:disabled {{ color: {C['text_muted']}; }}")
         self.global_match_cb.setToolTip(
             "启用全局词袋检索匹配：除相邻帧外，还会在历史关键帧中检索共视候选做匹配。\n"
             "更稳（尤其长序列、宽基线、回环场景），但耗时明显增加。\n"
@@ -1815,10 +2198,6 @@ class MainWindow(QMainWindow):
                   self._make_path_row("dist_coeffs"))
         self.self_calib_cb = QCheckBox("自标定径向畸变 k1")
         self.self_calib_cb.setChecked(True)
-        # 只用裸 color 声明会把禁用态也染成正常色，必须显式给 :disabled 规则
-        self.self_calib_cb.setStyleSheet(
-            f"QCheckBox {{ color: {C['text_primary']}; font-size: 11px; font-weight: 500; }}"
-            f"QCheckBox:disabled {{ color: {C['text_muted']}; }}")
         self.self_calib_cb.setToolTip(
             "仅在「自动」内参模式下生效（没有相机矩阵 / 畸变系数时）。\n"
             "BA 里把 k1 当共享参数估计；若 |k1| 显著，会用去畸变后的特征\n"
@@ -1828,9 +2207,6 @@ class MainWindow(QMainWindow):
 
         self.self_calib_iter_cb = QCheckBox("残余 k1 迭代（第三遍）")
         self.self_calib_iter_cb.setChecked(False)
-        self.self_calib_iter_cb.setStyleSheet(
-            f"QCheckBox {{ color: {C['text_primary']}; font-size: 11px; font-weight: 500; }}"
-            f"QCheckBox:disabled {{ color: {C['text_muted']}; }}")
         self.self_calib_iter_cb.setToolTip(
             "第二遍之后再估一次残余 k1，显著时用合成值跑第三遍。\n"
             "south-building 实测：k1 误差 40%→14%、中心 17%→9%、整圈形变减半，\n"
@@ -1860,6 +2236,15 @@ class MainWindow(QMainWindow):
         f2.addRow(StyledLabel("位姿校验:", font_size=11, color=C["text_secondary"]),
                   self.pose_outlier_spin)
 
+        self.pnp_probe_cb = QCheckBox("PnP 失败探针（只读诊断）")
+        self.pnp_probe_cb.setChecked(False)
+        self.pnp_probe_cb.setToolTip(
+            "对 PnP 失败的帧只读重试多种求解器 / 迭代 / 阈值并输出 [pnp-probe] 日志。\n"
+            "不参与解算，不改变任何输出产物，仅用于排查注册失败原因。")
+        f2.addRow(StyledLabel("PnP 诊断:", font_size=11, color=C["text_secondary"]),
+                  self.pnp_probe_cb)
+
+        self._apply_form_label_width(f2)
         self._sync_intrinsics_ui()
         cl.addLayout(f2)
 
@@ -1867,7 +2252,7 @@ class MainWindow(QMainWindow):
         self.dense_param_widget = QWidget()
         dp = QVBoxLayout(self.dense_param_widget)
         dp.setContentsMargins(0, 0, 0, 0)
-        dp.setSpacing(10)
+        dp.setSpacing(SPACING_3)
 
         self.dense_downscale_spin = StyledSpinBox()
         self.dense_downscale_spin.setRange(1, 4)
@@ -1902,6 +2287,7 @@ class MainWindow(QMainWindow):
             "1 = 不过滤（默认）；2 去掉单帧对产生的重复点，点云会更稀疏。")
         f3.addRow(StyledLabel("融合最小帧对:", font_size=11, color=C["text_secondary"]),
                   self.dense_min_views_spin)
+        self._apply_form_label_width(f3)
         dp.addLayout(f3)
         cl.addWidget(self.dense_param_widget)
 
@@ -1921,11 +2307,44 @@ class MainWindow(QMainWindow):
             "参考：scale=0.5 的 1080p 帧约 1.5 MiB/帧，1500 MiB 约可缓存 1000 帧。"
         )
 
+        self.use_accel_cb = QCheckBox("启用 Cython 加速")
+        self.use_accel_cb.setChecked(True)
+        self.use_accel_cb.setToolTip(
+            "使用 sfm_accel.pyd 加速匹配 / 投影 / BA 残差等内核。\n"
+            "关闭后全部走纯 Python，结果完全一致但慢约 1/3。\n"
+            "本机没有可用的加速模块时会自动回退，无需手动关闭。")
+
+        self.ba_threads_spin = StyledSpinBox()
+        self.ba_threads_spin.setRange(1, 64)
+        self.ba_threads_spin.setValue(1)
+        self.ba_threads_spin.setToolTip(
+            "Ceres 求解线程数。默认 1；Python 回调下单线程最快，\n"
+            "多线程通常更慢，且求解顺序变化可能使结果与默认不同。")
+
+        self.feat_workers_spin = StyledSpinBox()
+        self.feat_workers_spin.setRange(0, 64)
+        self.feat_workers_spin.setValue(0)
+        self.feat_workers_spin.setToolTip(
+            "特征提取并行进程数；0 表示按物理核与可用内存自动决定。")
+
         f4 = self._make_form()
         f4.addRow(
             StyledLabel("帧缓存上限(MiB):", font_size=11, color=C["text_secondary"]),
             self.frame_cache_spin,
         )
+        f4.addRow(
+            StyledLabel("Cython 加速:", font_size=11, color=C["text_secondary"]),
+            self.use_accel_cb,
+        )
+        f4.addRow(
+            StyledLabel("BA 线程数:", font_size=11, color=C["text_secondary"]),
+            self.ba_threads_spin,
+        )
+        f4.addRow(
+            StyledLabel("特征并行度:", font_size=11, color=C["text_secondary"]),
+            self.feat_workers_spin,
+        )
+        self._apply_form_label_width(f4)
         cl.addLayout(f4)
 
         self.frame_cache_hint = StyledLabel("", font_size=10, color=C["text_muted"])
@@ -1945,38 +2364,92 @@ class MainWindow(QMainWindow):
         self.dense_param_widget.setVisible(is_dense)
 
     def _refresh_frame_cache_hint(self, val: int):
-        base = "font-size: 10pt; font-family: 'Microsoft YaHei UI', 'Segoe UI', sans-serif;"
         if val <= 0:
             self.frame_cache_hint.setText(
                 "○ 缓存已禁用：每帧将逐次从磁盘读取（省内存，慢）"
             )
-            self.frame_cache_hint.setStyleSheet(f"color: {C['text_muted']}; {base}")
+            self.frame_cache_hint.setStyleSheet(label_qss(C["text_muted"], 10))
         elif val < 512:
             self.frame_cache_hint.setText(
                 f"⚠ 缓存偏小（{val} MiB）：长序列会频繁淘汰，命中率下降"
             )
-            self.frame_cache_hint.setStyleSheet(f"color: {C['danger']}; {base}")
+            self.frame_cache_hint.setStyleSheet(label_qss(C["warning"], 10))
         elif val < 1024:
             self.frame_cache_hint.setText(
                 f"○ 缓存 {val} MiB：约可容纳 340 帧 1080p（scale=0.5）"
             )
-            self.frame_cache_hint.setStyleSheet(f"color: {C['text_secondary']}; {base}")
+            self.frame_cache_hint.setStyleSheet(label_qss(C["text_secondary"], 10))
         else:
             self.frame_cache_hint.setText(
                 f"✓ 缓存 {val} MiB：约可容纳 {int(val / 1.5)} 帧 1080p（scale=0.5）"
             )
-            self.frame_cache_hint.setStyleSheet(f"color: {C['success']}; {base}")
+            self.frame_cache_hint.setStyleSheet(label_qss(C["success"], 10))
 
     def _apply_theme(self):
+        # QCheckBox 指示器由 AppStyle 自绘（QSS 在无图片资源时无法画勾选标记）
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: {C["bg"]}; }}
-            QWidget {{ background-color: transparent; color: {C["text_primary"]}; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }}
-            QScrollBar:vertical {{ background-color: {C["bg"]}; width: 8px; border: none; }}
-            QScrollBar::handle:vertical {{ background-color: {C["border"]}; border-radius: 4px; min-height: 24px; }}
-            QScrollBar::handle:vertical:hover {{ background-color: {C["text_secondary"]}; }}
-            QScrollBar::add-line, QScrollBar::sub-line {{ border: none; background: none; }}
+            QMainWindow, QWidget#centralRoot {{ background-color: {C["bg"]}; }}
+            QWidget {{
+                background-color: transparent; color: {C["text_primary"]};
+                font-family: {FONT_SANS}; font-size: 12px;
+            }}
+            {line_edit_qss("QLineEdit")}
+            QCheckBox {{
+                color: {C["text_primary"]}; font-size: 12px; font-weight: 500;
+                spacing: 8px; font-family: {FONT_SANS}; background: transparent;
+            }}
+            /* 指示器尺寸在此声明；颜色、勾选与各伪状态由 AppStyle 自绘 */
+            QCheckBox::indicator {{ width: 14px; height: 14px; }}
+            QCheckBox:hover {{ color: {C["on_accent"]}; }}
+            QCheckBox:pressed {{ color: {C["text_primary"]}; }}
+            QCheckBox:focus {{ color: {C["text_primary"]}; }}
+            QCheckBox:disabled {{ color: {C["text_disabled"]}; }}
+            QMessageBox {{ background-color: {C["bg_panel"]}; }}
+            QMessageBox QLabel {{
+                color: {C["text_primary"]}; background-color: transparent;
+                font-family: {FONT_SANS}; font-size: 12px;
+            }}
+            QMessageBox QPushButton {{
+                background-color: {C["btn_bg"]}; color: {C["text_primary"]};
+                border: 1px solid {C["btn_border"]}; border-radius: {RADIUS_BTN}px;
+                padding: 8px 16px; font-size: 12px; font-weight: 600;
+                font-family: {FONT_SANS}; min-width: 72px;
+            }}
+            QMessageBox QPushButton:focus {{ border-color: {C["border_focus"]}; }}
+            QMessageBox QPushButton:hover {{
+                background-color: {C["btn_hover"]}; border-color: {C["btn_hover_border"]};
+            }}
+            QMessageBox QPushButton:pressed {{ background-color: {C["btn_pressed"]}; }}
+            QMessageBox QPushButton:disabled {{
+                background-color: {C["btn_disabled_bg"]}; color: {C["btn_disabled_fg"]};
+                border-color: {C["btn_disabled_border"]};
+            }}
+            QScrollBar:vertical {{
+                background: transparent; width: 6px; margin: 0; border: none;
+            }}
+            QScrollBar::handle:vertical {{
+                background: transparent; border-radius: 3px; min-height: 24px;
+            }}
+            QScrollBar[hovered="true"]::handle:vertical {{ background: {C["tab_active_border"]}; }}
+            QScrollBar::handle:vertical:hover {{ background: {C["scrollbar_hover"]}; }}
+            QScrollBar::handle:vertical:pressed {{ background: {C["scrollbar_hover"]}; }}
+            QScrollBar::handle:vertical:disabled {{ background: transparent; }}
+            QScrollBar:horizontal {{
+                background: transparent; height: 6px; margin: 0; border: none;
+            }}
+            QScrollBar::handle:horizontal {{
+                background: transparent; border-radius: 3px; min-width: 24px;
+            }}
+            QScrollBar[hovered="true"]::handle:horizontal {{ background: {C["tab_active_border"]}; }}
+            QScrollBar::handle:horizontal:hover {{ background: {C["scrollbar_hover"]}; }}
+            QScrollBar::handle:horizontal:pressed {{ background: {C["scrollbar_hover"]}; }}
+            QScrollBar::handle:horizontal:disabled {{ background: transparent; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{
+                border: none; background: none; width: 0px; height: 0px;
+            }}
             QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
             QSplitter::handle {{ background-color: {C["border"]}; }}
+            {TAB_QSS}
         """)
 
     def _switch_tab(self, idx):
@@ -2094,6 +2567,10 @@ class MainWindow(QMainWindow):
             "self_calib_iter": self.self_calib_iter_cb.isChecked(),
             "rot_edge_weight": float(self.rot_edge_spin.value()),
             "pose_outlier_deg": float(self.pose_outlier_spin.value()),
+            "ba_threads": int(self.ba_threads_spin.value()),
+            "feat_workers": int(self.feat_workers_spin.value()),
+            "use_accel": self.use_accel_cb.isChecked(),
+            "pnp_probe": self.pnp_probe_cb.isChecked(),
             "feature_type": feature_type,
             "dense_downscale": self.dense_downscale_spin.value(),
             "dense_max_pairs": self.dense_pairs_spin.value(),
@@ -2106,45 +2583,51 @@ class MainWindow(QMainWindow):
         self.stop_btn.setEnabled(True)
         self.status_dot.set_status("running")
         self.status_text.setText("运行中…")
-        self.status_text.setStyleSheet(f"color: {C['success']}; font-size: 10pt;")
+        self.status_text.setStyleSheet(label_qss(C["text_secondary"], 10))
         self.progress_bar.setValue(0)
         self.progress_label.setText("准备启动…")
-        self.progress_label.setStyleSheet(f"color: {C['text_secondary']}; font-size: 10pt;")
+        self.progress_label.setStyleSheet(label_qss(C["text_secondary"], 10))
         self.log_viewer.clear()
 
         self._log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         self._log("  SfM 重建 启动")
         self._log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         if image_mode:
-            self._log(f"🖼  图片集:    {config['image_dir']}")
+            self._log(f"[INFO] 图片集:    {config['image_dir']}")
         else:
-            self._log(f"📹  视频:      {config['video']}")
-        self._log(f"💾  输出目录:  {config['output_dir']}")
-        self._log(f"📂  工作目录:  {config['workdir']}")
-        self._log(f"🧩  运行模式:  {'稀疏 + 稠密' if run_mode == 'dense' else '稀疏重建'}")
+            self._log(f"[INFO] 视频:      {config['video']}")
+        self._log(f"[INFO] 输出目录:  {config['output_dir']}")
+        self._log(f"[INFO] 工作目录:  {config['workdir']}")
+        self._log(f"[INFO] 运行模式:  {'稀疏 + 稠密' if run_mode == 'dense' else '稀疏重建'}")
         if image_mode:
-            self._log(f"📐  缩放比例:  {config['scale']:.2f}"
+            self._log(f"[INFO] 缩放比例:  {config['scale']:.2f}"
                       f"{'（直接引用原图）' if config['scale'] >= 0.999 else '（解码缩放后写盘）'}")
-            self._log(f"🖼  图片数量:  "
+            self._log(f"[INFO] 图片数量:  "
                       f"{'全部' if config['max_frames'] <= 0 else config['max_frames']}")
         else:
-            self._log(f"🎯  采样模式:  {config['sampling_mode']}")
-            self._log(f"⚙️   帧率:      {config['fps']} FPS")
-            self._log(f"📐  缩放比例:  {config['scale']:.2f}")
-            self._log(f"🎞️   帧数范围:  {config['min_frames']}–{config['max_frames']}")
+            self._log(f"[INFO] 采样模式:  {config['sampling_mode']}")
+            self._log(f"[INFO] 帧率:      {config['fps']} FPS")
+            self._log(f"[INFO] 缩放比例:  {config['scale']:.2f}")
+            self._log(f"[INFO] 帧数范围:  {config['min_frames']}–{config['max_frames']}")
         _ft_txt = {"orb": "ORB", "sift": "SIFT",
                    "rootsift": "RootSIFT（实验）"}.get(config["feature_type"],
                                                        config["feature_type"].upper())
-        self._log(f"🔎  特征描述子: {_ft_txt}")
-        self._log(f"🔍  初始焦距猜测: {'开（1.0×长边）' if config['use_focal_guess'] else '关'}")
-        self._log(f"🔁  回环检测:  {'开' if config['enable_loop'] else '关'}")
-        self._log(f"🧭  位姿图优化: {'开' if config['enable_pgo'] else '关'}")
-        self._log(f"🌐  全局匹配:  {'开' if config['enable_global_matching'] else '关'}")
+        self._log(f"[INFO] 特征描述子: {_ft_txt}")
+        self._log(f"[INFO] 初始焦距猜测: {'开（1.0×长边）' if config['use_focal_guess'] else '关'}")
+        self._log(f"[INFO] 回环检测:  {'开' if config['enable_loop'] else '关'}")
+        self._log(f"[INFO] 位姿图优化: {'开' if config['enable_pgo'] else '关'}")
+        self._log(f"[INFO] 全局匹配:  {'开' if config['enable_global_matching'] else '关'}")
+        _fw = config["feat_workers"]
+        self._log(
+            f"[INFO] 加速/并行: {'Cython' if config['use_accel'] else '纯 Python'}，"
+            f"BA 线程 {config['ba_threads']}，特征并行 {'自动' if _fw == 0 else _fw}")
+        if config["pnp_probe"]:
+            self._log("[INFO] PnP 失败探针: 开（只读诊断）")
         _fcmb = config["frame_cache_mb"]
         if _fcmb <= 0:
-            self._log("🧠  帧缓存:     已禁用")
+            self._log("[INFO] 帧缓存:     已禁用")
         else:
-            self._log(f"🧠  帧缓存:     {_fcmb} MiB（稠密阶段预加载）")
+            self._log(f"[INFO] 帧缓存:     {_fcmb} MiB（稠密阶段预加载）")
         # 界面的 _log 只进文本框，日志文件里看不到参数；这里同步写一份到 logging
         logger.info(
             "[配置] 模式=%s 输入=%s 特征=%s scale=%.2f 焦距猜测=%s "
@@ -2153,11 +2636,16 @@ class MainWindow(QMainWindow):
             config["feature_type"], config["scale"],
             config["use_focal_guess"], config["enable_loop"],
             config["enable_pgo"], config["enable_global_matching"], _fcmb)
+        logger.info(
+            "[配置] 加速=%s BA线程=%d 特征并行=%s PnP探针=%s",
+            config["use_accel"], config["ba_threads"],
+            config["feat_workers"] if config["feat_workers"] > 0 else "自动",
+            config["pnp_probe"])
         logger.info("[配置] 输出=%s 工作目录=%s",
                     config["output_dir"], config["workdir"])
         if run_mode == "dense":
             self._log(
-                f"🧊  稠密参数:  降采样 ×{config['dense_downscale']}，"
+                f"[INFO] 稠密参数:  降采样 ×{config['dense_downscale']}，"
                 f"最多 {config['dense_max_pairs']} 对，"
                 f"体素 {config['dense_voxel_ratio']:.4f}"
             )
@@ -2173,7 +2661,7 @@ class MainWindow(QMainWindow):
     def _on_stop(self):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self._log("\n⏹ 正在停止…")
+            self._log("\n[STOP] 正在停止…")
 
     def _on_finished(self, success, message):
         self.start_btn.setEnabled(True)
@@ -2183,27 +2671,27 @@ class MainWindow(QMainWindow):
 
         if success:
             self.status_dot.set_status("done")
-            self.status_text.setText("完成 ✓")
-            self.status_text.setStyleSheet(f"color: {C['success']}; font-size: 10pt;")
+            self.status_text.setText("完成")
+            self.status_text.setStyleSheet(label_qss(C["success"], 10))
             self.progress_bar.setValue(100)
             self.progress_label.setText("重建完成！")
-            self.progress_label.setStyleSheet(f"color: {C['success']}; font-size: 10pt;")
-            self._log(f"✅ {message}")
-            self._log("🎉 SfM 重建完成！请在输出目录查看结果。")
+            self.progress_label.setStyleSheet(label_qss(C["success"], 10))
+            self._log(f"[OK] {message}")
+            self._log("[DONE] SfM 重建完成！请在输出目录查看结果。")
         elif canceled:
             self.status_dot.set_status("idle")
             self.status_text.setText("已取消")
-            self.status_text.setStyleSheet(f"color: {C['text_secondary']}; font-size: 10pt;")
+            self.status_text.setStyleSheet(label_qss(C["text_muted"], 10))
             self.progress_label.setText("已取消")
-            self.progress_label.setStyleSheet(f"color: {C['text_secondary']}; font-size: 10pt;")
-            self._log(f"⏹ {message}")
+            self.progress_label.setStyleSheet(label_qss(C["text_muted"], 10))
+            self._log(f"[STOP] {message}")
         else:
             self.status_dot.set_status("error")
-            self.status_text.setText("失败 ✗")
-            self.status_text.setStyleSheet(f"color: {C['danger']}; font-size: 10pt;")
+            self.status_text.setText("失败")
+            self.status_text.setStyleSheet(label_qss(C["danger"], 10))
             self.progress_label.setText("重建失败")
-            self.progress_label.setStyleSheet(f"color: {C['danger']}; font-size: 10pt;")
-            self._log(f"❌ {message}")
+            self.progress_label.setStyleSheet(label_qss(C["danger"], 10))
+            self._log(f"[ERR] {message}")
 
         self._refresh_cache_hint()
 
@@ -2293,7 +2781,7 @@ class MainWindow(QMainWindow):
             global_idx = start + i
             if i % self._preview_cols == 0:
                 row = QHBoxLayout()
-                row.setSpacing(8)
+                row.setSpacing(SPACING_2)
                 row.setAlignment(Qt.AlignCenter)
                 self.thumb_layout.addLayout(row)
 
@@ -2314,19 +2802,29 @@ class MainWindow(QMainWindow):
                 lbl = QLabel()
                 lbl.setPixmap(pix)
                 lbl.setAlignment(Qt.AlignCenter)
-                lbl.setStyleSheet(f"background-color: {C['bg']}; border: 1px solid {C['border_light']}; border-radius: 6px;")
+                lbl.setStyleSheet(f"""
+                    QLabel {{
+                        background-color: {C['bg']}; border: 1px solid {C['border_light']};
+                        border-radius: {RADIUS_INPUT}px;
+                    }}
+                """)
 
                 card = QWidget()
+                card.setObjectName("thumbCard")
+                card.setAttribute(Qt.WA_StyledBackground, True)
                 cl = QVBoxLayout(card)
-                cl.setContentsMargins(2, 2, 2, 2)
-                cl.setSpacing(2)
+                cl.setContentsMargins(4, 4, 4, 4)
+                cl.setSpacing(SPACING_1)
                 cl.addWidget(lbl)
 
                 fl = StyledLabel(f"帧 {global_idx}", font_size=9, color=C["text_muted"])
                 fl.setAlignment(Qt.AlignCenter)
                 cl.addWidget(fl)
 
-                card.setStyleSheet(f"background-color: {C['bg_card']}; border: 1px solid {C['border_light']}; border-radius: 8px;")
+                card.setStyleSheet(
+                    f"QWidget#thumbCard {{ background-color: {C['bg_card']}; "
+                    f"border: 1px solid {C['border_light']}; "
+                    f"border-radius: {RADIUS_BTN}px; }}")
                 row.addWidget(card)
             except Exception:
                 pass
@@ -2381,7 +2879,7 @@ def main():
     setup_logging()
     set_affinity_to_all_cores()
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    app.setStyle(AppStyle())
     app.setApplicationName("SfM Reconstruction")
     window = MainWindow()
     window.show()
